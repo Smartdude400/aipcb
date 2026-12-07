@@ -140,7 +140,15 @@ impl Studio {
         let boards = model::list_boards(&root);
         let board = boards.first().cloned().unwrap_or_default();
         let kicad_home = std::env::var("KICAD_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Programs\\KiCad\\10.0")
+            // Per-user install first, then the all-users one.
+            let per_user = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Programs\\KiCad\\10.0");
+            let all_users = PathBuf::from(std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into()))
+                .join("KiCad\\10.0");
+            if !per_user.join("bin\\kicad-cli.exe").exists() && all_users.join("bin\\kicad-cli.exe").exists() {
+                all_users
+            } else {
+                per_user
+            }
         });
         let mut s = Self {
             files: BoardFiles::new(&root, &board),

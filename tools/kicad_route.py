@@ -7,7 +7,6 @@ Steps: optional rip-up -> optional copper pours -> export Specctra .dsn -> freer
 """
 
 import argparse
-import os
 import shutil
 import subprocess
 import sys
@@ -17,16 +16,11 @@ from pathlib import Path
 import pcbnew
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import FREEROUTING_CLI as FREEROUTING  # noqa: E402
 from common import board_paths  # noqa: E402
 from kicad_view import export_board  # noqa: E402
 
 MM = pcbnew.FromMM
-FREEROUTING = Path(
-    os.environ.get(
-        "FREEROUTING_CLI",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "freerouting" / "cli" / "freerouting-cli.exe",
-    )
-)
 
 
 def rip_up(board):

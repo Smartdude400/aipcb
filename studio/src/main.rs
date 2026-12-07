@@ -36,8 +36,35 @@ fn find_project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_default()
 }
 
+/// Apply the tool paths that setup.ps1 saved in `aipcb.local.json` (keys are environment variable names).
+/// A variable that is already set wins. `UV` is put on PATH so `uv run` works for Studio and the agents.
+fn load_local_config(root: &std::path::Path) {
+    let Ok(text) = std::fs::read_to_string(root.join("aipcb.local.json")) else { return };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(text.trim_start_matches('\u{feff}')) else {
+        return;
+    };
+    for (key, value) in map {
+        let Some(value) = value.as_str().filter(|v| !v.is_empty() && !key.starts_with('_')) else { continue };
+        if key == "UV" {
+            let dir = PathBuf::from(value).parent().map(PathBuf::from).unwrap_or_default();
+            let mut paths = vec![dir];
+            if let Some(old) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&old));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                // SAFETY: runs at startup, before any other thread exists.
+                unsafe { std::env::set_var("PATH", joined) };
+            }
+        } else if std::env::var_os(&key).is_none() {
+            // SAFETY: as above.
+            unsafe { std::env::set_var(&key, value) };
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let root = find_project_root();
+    load_local_config(&root);
     // AIPCB_SIZE=WxH sets the start size (for testing layouts).
     let size = std::env::var("AIPCB_SIZE")
         .ok()

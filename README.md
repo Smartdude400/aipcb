@@ -15,6 +15,35 @@ live: select a part, ask the AI to explain or change it, and see every step it t
 
 **Project page: <https://smartdude400.github.io/aipcb/>** (built from [`docs/`](docs/index.html)).
 
+## Install (Windows 10/11)
+- **Ready-made:** download `aipcb-<version>-windows-x64.zip` from
+  [Releases](https://github.com/Smartdude400/aipcb/releases/latest), unzip it and double-click `setup.cmd`.
+  aipcb Studio is already built (`bin\aipcb-studio.exe`), so you don't need Rust.
+- **From source:** `git clone https://github.com/Smartdude400/aipcb.git`, `cd aipcb`, `.\setup.cmd`.
+
+Setup looks for uv, KiCad 10, Freerouting CLI 2.6.0 and Claude Code, and for Rust if it has to build Studio. For each
+one it can't find, it asks whether to install it, use a copy you already have (you type its path), or skip it.
+Downloads come from each project's official source. Files from GitHub releases are checked against their published
+SHA-256. Setup then installs the Python packages (`uv sync`), builds and checks the example board, and builds aipcb
+Studio. If Rust isn't installed, it uses or downloads the ready-made Studio instead.
+
+The paths are saved in `aipcb.local.json` (not committed). The pipeline scripts and Studio read it. An environment
+variable with the same name (`KICAD_HOME`, `FREEROUTING_CLI`, `UV`, `CLAUDE_BIN`) overrides a value. Run setup again
+at any time to change a path.
+
+| Option | What it does |
+|---|---|
+| `-KicadPath <path>` | Use this KiCad 10: its folder (e.g. `C:\Program Files\KiCad\10.0`) or its `kicad-cli.exe` |
+| `-FreeroutingPath <path>` | Use this `freerouting-cli.exe` (or the folder that holds it) |
+| `-UvPath`, `-ClaudePath`, `-CargoPath` | Use this uv, Claude Code CLI or Rust `cargo.exe` (file or folder) |
+| `-Prebuilt` | Download aipcb Studio from the latest release instead of building it |
+| `-NoStudio` | Set up the pipeline only |
+| `-SkipClaude` | Don't install Claude Code (use an OpenAI-compatible endpoint in Studio) |
+| `-Yes` | Don't ask: install whatever is missing |
+| `-DryRun` | Only show what was found and what would be done |
+
+Example: `.\setup.cmd -KicadPath "D:\KiCad\10.0" -FreeroutingPath "D:\Tools\freerouting-cli.exe"`.
+
 ## aipcb Studio (desktop app)
 `studio\target\release\aipcb-studio.exe`: a Rust app to view boards and work with Claude on them.
 - **Layout:** the top bar has the board picker with a status line (what is running, ERC/DRC state), the view switch
@@ -49,9 +78,10 @@ live: select a part, ask the AI to explain or change it, and see every step it t
   issue to jump to it, "Ask … to fix" sends them to the AI). Inspect shows the selected parts with pad-to-net
   mapping, and its Explain, Change…, Review and Zoom buttons act on the whole board when nothing is selected.
   Project shows the circuit description, a 3D picture and the LCSC coverage.
-- **For the Claude Code backend you need the CLI, signed in:** run `irm https://claude.ai/install.ps1 | iex` in PowerShell, then
-  `claude` once to log in. To use a specific copy, set `CLAUDE_BIN`.
-- **Build the app:** `cargo build --release` in `studio\`.
+- **For the Claude Code backend you need the CLI, signed in:** setup installs it if you want, or run
+  `irm https://claude.ai/install.ps1 | iex` in PowerShell yourself. Then run `claude` once to log in. To use a specific
+  copy, run setup with `-ClaudePath` or set `CLAUDE_BIN`.
+- **Build the app:** setup does it, or run `cargo build --release` in `studio\`.
 
 ## Looking at a design
 | What | Where |
@@ -73,3 +103,9 @@ uv run tools/check.py <board>
 uv run tools/render.py <board>
 uv run tools/fab.py <board>
 ```
+
+## Making a release
+Raise the version in `studio/Cargo.toml` and `pyproject.toml`, add a `## <version>` section to
+[`CHANGELOG.md`](CHANGELOG.md), commit and push. Then run `.\tools\release.ps1` to build the files in `build\release\`
+(the project zip with `bin\aipcb-studio.exe`, the exe on its own and `SHA256SUMS.txt`), and
+`.\tools\release.ps1 -Publish` to create the GitHub release with them.

@@ -1,5 +1,6 @@
 """Shared paths and helpers. Imported by both the project Python (uv) and KiCad's bundled Python."""
 
+import json
 import os
 import subprocess
 import sys
@@ -12,13 +13,43 @@ BUILD = ROOT / "build"
 LOCAL_FOOTPRINTS = ROOT / "libs" / "footprints"  # project-specific <Lib>.pretty folders
 LOCAL_SYMBOLS = ROOT / "libs" / "symbols"  # project-specific .kicad_sym files
 
-KICAD_HOME = Path(
-    os.environ.get("KICAD_HOME", Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "KiCad" / "10.0")
-)
+LOCAL_CONFIG = ROOT / "aipcb.local.json"  # tool paths for this machine, written by setup.ps1 (not committed)
+
+
+def _load_local_config():
+    """Use the tool paths saved by setup.ps1. An environment variable that is already set wins."""
+    try:
+        data = json.loads(LOCAL_CONFIG.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return
+    for key, value in data.items():
+        if not key.startswith("_") and isinstance(value, str) and value:
+            os.environ.setdefault(key, value)
+
+
+def _kicad_home() -> Path:
+    if os.environ.get("KICAD_HOME"):
+        return Path(os.environ["KICAD_HOME"])
+    # The KiCad installer offers a per-user install (LOCALAPPDATA) and an all-users one (Program Files).
+    candidates = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "KiCad" / "10.0",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad" / "10.0",
+    ]
+    return next((c for c in candidates if (c / "bin" / "kicad-cli.exe").exists()), candidates[0])
+
+
+_load_local_config()
+KICAD_HOME = _kicad_home()
 KICAD_BIN = KICAD_HOME / "bin"
 KICAD_CLI = KICAD_BIN / "kicad-cli.exe"
 KICAD_PY = KICAD_BIN / "python.exe"
 KICAD_SHARE = KICAD_HOME / "share" / "kicad"
+FREEROUTING_CLI = Path(
+    os.environ.get(
+        "FREEROUTING_CLI",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "freerouting" / "cli" / "freerouting-cli.exe",
+    )
+)
 
 
 def setup_kicad_env():

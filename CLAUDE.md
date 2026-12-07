@@ -11,7 +11,12 @@ scripted with `kicad-cli`.
 - `libs/footprints/<Lib>.pretty`, `libs/symbols/*.kicad_sym`: project-specific parts. They override stock libs.
 - `build/<board>/`: generated output (netlist.json, schematic SVG, drc.json, renders, fab). Not committed.
 - `tools/`: pipeline scripts. `kicad_sync.py` runs in KiCad's bundled Python (it needs `pcbnew`). The others run
-  with `uv run`.
+  with `uv run`. `tools/release.ps1 [-Publish]` builds the release files (and the GitHub release) from HEAD.
+- `setup.ps1` (run via `setup.cmd`): finds or installs uv, KiCad 10, Freerouting CLI, Claude Code and Rust, then
+  writes `aipcb.local.json` (tool paths for this machine, not committed). `tools/common.py` and Studio's `main.rs`
+  load it at startup. Keys are environment variable names, and a variable that is already set wins. `UV` is put on
+  PATH. Test it with `-DryRun`. Keep it ASCII and Windows PowerShell 5.1 compatible.
+- `CHANGELOG.md`: release notes. `release.ps1` publishes the `## <version>` section (version from `studio/Cargo.toml`).
 
 ## Commands (run from the repo root)
 ```

@@ -197,6 +197,7 @@
   .term pre .p { color: var(--faint); user-select: none; }
   .term .copy { position: absolute; top: 9px; right: 9px; }
   .term p.after { margin: 0; padding: 0 16px 14px; color: var(--dim); font-size: 14px; }
+  .cmd .lead { margin: 0 0 10px; color: var(--dim); font-size: 14.5px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 
   /* ---------- footer */
   footer { border-top: 1px solid var(--border); padding: 40px 0 56px; color: var(--faint); font-size: 14px; }
@@ -454,7 +455,7 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
 <section id="start">
   <div class="wrap">
     <div class="kicker rise">Get started</div>
-    <h2 class="rise">Build the example board in a few minutes.</h2>
+    <h2 class="rise">One setup script, then build the example board.</h2>
     <div class="start">
       <div class="reqs rise">
         <h4>You need</h4>
@@ -463,30 +464,28 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
           <li><b>KiCad 10</b><span>Board files, DRC, renders and 3D export.</span></li>
           <li><b>uv</b><span>Runs the Python pipeline and installs SKiDL.</span></li>
           <li><b>Freerouting CLI 2.6</b><span>For autorouting. No Java needed.</span></li>
-          <li><b>Rust</b><span>To build aipcb Studio.</span></li>
           <li><b>An AI</b><span>Claude Code with your login, or any OpenAI-compatible endpoint.</span></li>
+          <li><b>setup.cmd</b><span>Finds these, or installs the ones you don't have. Rust is only needed to build Studio from source.</span></li>
         </ul>
       </div>
       <div class="steps">
         <div class="cmd rise">
-          <h4><i>1</i>Get the code and build the example</h4>
+          <h4><i>1</i>Get aipcb</h4>
+          <p class="lead"><a class="btn small primary rel" href="#start">Download for Windows</a><span>Unzip it. Studio is already built. Or clone the source:</span></p>
           <div class="term"><pre><code><span class="p">&gt; </span><span id="clone">git clone https://github.com/OWNER/aipcb.git</span>
-<span class="p">&gt; </span>cd aipcb
-<span class="p">&gt; </span>uv run tools/build.py example_ldo --place
+<span class="p">&gt; </span>cd aipcb</code></pre><button class="btn small copy" type="button">Copy</button></div>
+        </div>
+        <div class="cmd rise">
+          <h4><i>2</i>Run setup</h4>
+          <div class="term"><pre><code><span class="p">&gt; </span>.\setup.cmd</code></pre><button class="btn small copy" type="button">Copy</button>
+            <p class="after">Or double-click it. For each tool it can't find, it asks: install it, use a copy you already have, or skip it. Then it tests the pipeline. Already have KiCad somewhere else? Run <code>.\setup.cmd -KicadPath "D:\KiCad\10.0"</code>. <code>-DryRun</code> shows what it would do.</p></div>
+        </div>
+        <div class="cmd rise">
+          <h4><i>3</i>Route and check a board, or open Studio</h4>
+          <div class="term"><pre><code><span class="p">&gt; </span>uv run tools/build.py example_ldo --place
 <span class="p">&gt; </span>uv run tools/autoroute.py example_ldo --pour GND
-<span class="p">&gt; </span>uv run tools/check.py example_ldo</code></pre><button class="btn small copy" type="button">Copy</button></div>
-        </div>
-        <div class="cmd rise">
-          <h4><i>2</i>Build and open aipcb Studio</h4>
-          <div class="term"><pre><code><span class="p">&gt; </span>cd studio
-<span class="p">&gt; </span>cargo build --release
-<span class="p">&gt; </span>.\target\release\aipcb-studio.exe</code></pre><button class="btn small copy" type="button">Copy</button></div>
-        </div>
-        <div class="cmd rise">
-          <h4><i>3</i>Connect an AI</h4>
-          <div class="term"><pre><code><span class="p">&gt; </span>irm https://claude.ai/install.ps1 | iex
-<span class="p">&gt; </span>claude</code></pre><button class="btn small copy" type="button">Copy</button>
-            <p class="after">Run <code>claude</code> once to sign in. Or skip this and pick a local model under Connections in Studio: running servers show up by themselves.</p></div>
+<span class="p">&gt; </span>uv run tools/check.py example_ldo</code></pre><button class="btn small copy" type="button">Copy</button>
+            <p class="after">Setup prints where aipcb Studio is and offers to start it. Sign in to Claude Code by running <code>claude</code> once, or pick a local model under Connections in Studio: running servers show up by themselves.</p></div>
         </div>
       </div>
     </div>
@@ -517,6 +516,7 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
     var owner = m[1], repo = location.pathname.split('/').filter(Boolean)[0] || (owner + '.github.io');
     var url = 'https://github.com/' + owner + '/' + repo;
     document.querySelectorAll('a.gh').forEach(function (a) { a.href = url; });
+    document.querySelectorAll('a.rel').forEach(function (a) { a.href = url + '/releases/latest'; });
     var c = document.getElementById('clone');
     if (c) c.textContent = 'git clone ' + url + '.git';
   })();

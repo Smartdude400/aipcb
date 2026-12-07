@@ -11,3 +11,5 @@ fp-info-cache
 *.lck
 _autosave-*
 \#auto_saved_files#
+aipcb.local.json
+bin/
