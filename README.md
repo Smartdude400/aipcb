@@ -1,7 +1,19 @@
 # aipcb
 
-PCB designs made with Claude: the circuit is written in Python ([SKiDL](https://github.com/devbisme/skidl)) and the
-board is laid out in [KiCad 10](https://www.kicad.org/).
+**Design circuit boards in Python. Watch the AI do the work.**
+
+The circuit is written in Python ([SKiDL](https://github.com/devbisme/skidl)), the board is laid out in
+[KiCad 10](https://www.kicad.org/), and every step from checks to fab files is a script. aipcb Studio shows the board
+live: select a part, ask the AI to explain or change it, and see every step it takes.
+
+![aipcb Studio: Copilot on the left, the PCB in the middle, parts and the selected part's details on the right](docs/assets/hero.webp)
+
+| | |
+|---|---|
+| ![Live 3D view](docs/assets/3d.webp) | ![The circuit code next to the board](docs/assets/code.webp) |
+| ![Net highlight and part details](docs/assets/net.webp) | ![AI connections: Claude Code or any OpenAI-compatible endpoint](docs/assets/connect.webp) |
+
+The project page is in [`docs/`](docs/index.html) (GitHub Pages: serve from the `docs` folder of `main`).
 
 ## aipcb Studio (desktop app)
 `studio\target\release\aipcb-studio.exe`: a Rust app to view boards and work with Claude on them.

@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>aipcb: design circuit boards in Python, with an AI you can watch</title>
+<meta name="description" content="aipcb turns a SKiDL circuit into a routed, checked KiCad board and the files to order it. aipcb Studio shows the board live and lets you ask an AI to explain or change any part.">
+<meta property="og:title" content="aipcb: circuit boards as code, with an AI copilot">
+<meta property="og:description" content="Python circuits, KiCad 10 boards, scripted checks and JLCPCB export, plus a desktop studio where you watch the AI work.">
+<meta property="og:image" content="assets/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0d0d0e">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2348d08c'/%3E%3Crect x='10' y='10' width='12' height='12' rx='2' fill='none' stroke='%230d0d0e' stroke-width='2.4'/%3E%3Cpath d='M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4' stroke='%230d0d0e' stroke-width='2'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0d0d0e;
+    --panel: #1b1b1d;
+    --panel-2: #232326;
+    --card: #2a2a2e;
+    --border: #343438;
+    --text: #eaeaec;
+    --dim: #a2a2aa;
+    --faint: #6e6e76;
+    --accent: #48d08c;
+    --accent-ink: #0d0d0e;
+    --accent-soft: rgba(72, 208, 140, 0.12);
+    --copper: #f2545b;
+    --copper-b: #4f8cff;
+    --pad: #e0b84f;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", "SF Mono", Consolas, "Liberation Mono", monospace;
+    --radius: 10px;
+    --max: 1180px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.6 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-decoration: none; }
+  img { display: block; max-width: 100%; height: auto; }
+  code, pre, kbd { font-family: var(--mono); }
+  .wrap { max-width: var(--max); margin: 0 auto; padding: 0 24px; }
+  .row > *, .split > *, .start > *, .steps > *, .pipe > *, .grid > * { min-width: 0; }
+
+  /* ---------- nav */
+  nav {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(13, 13, 14, 0.86);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  nav .wrap { display: flex; align-items: center; gap: 28px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; font-size: 17px; letter-spacing: -0.01em; }
+  .brand svg { width: 28px; height: 28px; }
+  .brand span { color: var(--faint); font-weight: 400; }
+  .links { display: flex; gap: 22px; margin-left: 8px; font-size: 14.5px; color: var(--dim); }
+  .links a:hover { color: var(--text); }
+  .nav-right { margin-left: auto; display: flex; gap: 10px; }
+
+  .btn {
+    display: inline-flex; align-items: center; gap: 8px;
+    height: 40px; padding: 0 16px;
+    border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel-2); color: var(--text);
+    font: 600 14.5px var(--sans);
+    cursor: pointer; transition: background .15s, border-color .15s, transform .15s;
+  }
+  .btn:hover { background: var(--card); border-color: #4a4a50; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  .btn.primary:hover { background: #5ad99a; }
+  .btn.small { height: 34px; padding: 0 12px; font-size: 13.5px; }
+  .btn svg { width: 17px; height: 17px; }
+
+  /* ---------- hero */
+  header.hero { position: relative; overflow: hidden; padding: 88px 0 40px; }
+  header.hero::before {
+    content: ""; position: absolute; inset: 0; z-index: -1;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.035) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px);
+    background-size: 32px 32px;
+    mask-image: linear-gradient(to bottom, #000 0%, #000 45%, transparent 85%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 45%, transparent 85%);
+  }
+  .eyebrow {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 12px 5px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel);
+    color: var(--dim); font-size: 13px;
+  }
+  .eyebrow b { background: var(--accent-soft); color: var(--accent); font-weight: 600; padding: 1px 8px; border-radius: 999px; }
+  h1 {
+    margin: 22px 0 0; max-width: 900px;
+    font-size: clamp(38px, 5.6vw, 64px); line-height: 1.04; letter-spacing: -0.035em; font-weight: 720;
+  }
+  h1 em { font-style: normal; color: var(--accent); }
+  .lede { max-width: 700px; margin: 22px 0 0; color: var(--dim); font-size: 19px; line-height: 1.55; }
+  .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
+  .cta .btn { height: 46px; padding: 0 20px; font-size: 15.5px; }
+
+  .shot {
+    margin-top: 56px;
+    border-radius: 12px; border: 1px solid var(--border);
+    background: var(--panel); overflow: hidden;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+  }
+  .shot .bar { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-bottom: 1px solid var(--border); }
+  .shot .bar i { width: 11px; height: 11px; border-radius: 50%; background: #3a3a3f; }
+  .shot .bar span { margin-left: 10px; font-size: 12.5px; color: var(--faint); }
+  .shot img { width: 100%; cursor: zoom-in; }
+
+  .strip { display: flex; flex-wrap: wrap; gap: 10px 26px; justify-content: center; margin: 34px 0 0; color: var(--dim); font-size: 14.5px; }
+  .strip span { display: inline-flex; align-items: center; gap: 9px; }
+  .strip span::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); }
+
+  /* ---------- sections */
+  section { padding: 96px 0; border-top: 1px solid var(--border); }
+  .kicker { color: var(--accent); font: 600 13px var(--sans); letter-spacing: .08em; text-transform: uppercase; }
+  h2 { margin: 10px 0 0; font-size: clamp(30px, 3.6vw, 42px); line-height: 1.1; letter-spacing: -0.025em; font-weight: 700; max-width: 760px; }
+  .intro { color: var(--dim); font-size: 18px; max-width: 680px; margin: 16px 0 0; }
+
+  .rows { margin-top: 64px; display: grid; gap: 88px; }
+  .row { display: grid; grid-template-columns: 5fr 7fr; gap: 56px; align-items: center; }
+  .row.flip { grid-template-columns: 7fr 5fr; }
+  .row.flip .text { order: 2; }
+  .row h3 { margin: 0; font-size: 26px; letter-spacing: -0.015em; line-height: 1.2; }
+  .row p { color: var(--dim); margin: 14px 0 0; font-size: 16.5px; }
+  .row ul { margin: 18px 0 0; padding: 0; list-style: none; display: grid; gap: 9px; }
+  .row li { display: flex; gap: 10px; color: var(--text); font-size: 15px; }
+  .row li::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 4px; border-radius: 4px; background: var(--accent-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.2l2.6 2.6L12 5.4' fill='none' stroke='%2348d08c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/14px no-repeat; }
+  .frame { border-radius: var(--radius); border: 1px solid var(--border); overflow: hidden; background: var(--panel); box-shadow: 0 16px 40px rgba(0,0,0,0.35); }
+  .frame img { width: 100%; cursor: zoom-in; }
+  .frame.tall { max-width: 380px; justify-self: center; }
+  kbd { font-size: 13px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); }
+
+  /* ---------- pipeline */
+  .pipe { margin-top: 56px; display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; counter-reset: step; }
+  .step {
+    position: relative; padding: 18px 16px 16px; border-radius: var(--radius);
+    background: var(--panel); border: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  }
+  .step::before {
+    counter-increment: step; content: counter(step);
+    width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--accent); font: 600 13px var(--mono);
+  }
+  .step:not(:last-child)::after {
+    content: ""; position: absolute; top: 30px; right: -12px; width: 12px; height: 1px; background: var(--border);
+  }
+  .step h4 { margin: 4px 0 0; font-size: 16px; }
+  .step p { margin: 0; color: var(--dim); font-size: 14px; line-height: 1.5; flex: 1; }
+  .step code { display: block; font-size: 11.5px; color: var(--accent); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 7px 8px; overflow-wrap: break-word; line-height: 1.45; }
+  .nw { white-space: nowrap; }
+
+  /* ---------- code sample */
+  .split { margin-top: 56px; display: grid; grid-template-columns: 4fr 7fr; gap: 48px; align-items: start; }
+  .split .notes { display: grid; gap: 22px; }
+  .note h4 { margin: 0; font-size: 17px; }
+  .note p { margin: 6px 0 0; color: var(--dim); font-size: 15px; }
+  pre.code {
+    margin: 0; padding: 0; overflow: auto; border-radius: var(--radius);
+    background: var(--panel); border: 1px solid var(--border); font-size: 13.5px; line-height: 1.65;
+  }
+  pre.code .head { display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--border); color: var(--faint); font-size: 12.5px; }
+  pre.code .body { display: block; padding: 16px 18px 18px; color: var(--text); }
+  .k { color: #c692e9; } .s { color: #98c882; } .c { color: #6e7680; } .n { color: #dea56e; } .f { color: #6eb2f0; }
+
+  /* ---------- feature grid */
+  .grid { margin-top: 56px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .card { padding: 24px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--border); }
+  .card .ico { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .card .ico svg { width: 18px; height: 18px; }
+  .card h4 { margin: 16px 0 0; font-size: 17px; }
+  .card p { margin: 8px 0 0; color: var(--dim); font-size: 15px; }
+
+  /* ---------- get started */
+  .start { margin-top: 56px; display: grid; grid-template-columns: 4fr 7fr; gap: 48px; align-items: start; }
+  .reqs { padding: 22px 24px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--border); }
+  .reqs h4 { margin: 0 0 12px; font-size: 15px; color: var(--dim); font-weight: 600; }
+  .reqs ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; }
+  .reqs li { display: grid; gap: 2px; }
+  .reqs li b { font-weight: 600; }
+  .reqs li span { color: var(--dim); font-size: 14px; }
+  .steps { display: grid; gap: 18px; }
+  .cmd h4 { margin: 0 0 8px; font-size: 16px; display: flex; align-items: center; gap: 10px; }
+  .cmd h4 i { font-style: normal; width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; background: var(--panel-2); border: 1px solid var(--border); color: var(--accent); font: 600 12.5px var(--mono); }
+  .term { position: relative; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--border); }
+  .term pre { margin: 0; padding: 14px 64px 14px 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.7; color: var(--text); }
+  .term pre .p { color: var(--faint); user-select: none; }
+  .term .copy { position: absolute; top: 9px; right: 9px; }
+  .term p.after { margin: 0; padding: 0 16px 14px; color: var(--dim); font-size: 14px; }
+
+  /* ---------- footer */
+  footer { border-top: 1px solid var(--border); padding: 40px 0 56px; color: var(--faint); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 16px 28px; align-items: center; }
+  footer .brand { color: var(--text); }
+  footer .grow { flex: 1; }
+  footer a:hover { color: var(--text); }
+
+  /* ---------- lightbox */
+  .lb { position: fixed; inset: 0; z-index: 50; display: none; place-items: center; padding: 32px; background: rgba(0,0,0,0.86); cursor: zoom-out; }
+  .lb.open { display: grid; }
+  .lb img { max-height: 92vh; width: auto; border-radius: 10px; border: 1px solid var(--border); }
+
+  /* ---------- entrance */
+  .rise { opacity: 0; transform: translateY(14px); transition: opacity .6s ease, transform .6s ease; }
+  .rise.in { opacity: 1; transform: none; }
+  @media (prefers-reduced-motion: reduce) { .rise { opacity: 1; transform: none; transition: none; } html { scroll-behavior: auto; } }
+
+  /* ---------- responsive */
+  @media (max-width: 1020px) {
+    .pipe { grid-template-columns: repeat(3, 1fr); }
+    .step:nth-child(3)::after { display: none; }
+  }
+  @media (max-width: 860px) {
+    .links { display: none; }
+    .row, .row.flip, .split, .start { grid-template-columns: 1fr; gap: 28px; }
+    .row.flip .text { order: 0; }
+    .grid { grid-template-columns: 1fr 1fr; }
+    section { padding: 72px 0; }
+  }
+  @media (max-width: 560px) {
+    .wrap { padding: 0 18px; }
+    .lede { font-size: 17px; }
+    pre.code { font-size: 12px; }
+    .pipe, .grid { grid-template-columns: 1fr; }
+    .step::after { display: none; }
+    header.hero { padding-top: 56px; }
+    .nav-right .btn:not(.primary) { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="aipcb home">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#48d08c"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#0d0d0e" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#0d0d0e" stroke-width="2"/></svg>
+      aipcb <span>Studio</span>
+    </a>
+    <div class="links">
+      <a href="#studio">Studio</a>
+      <a href="#pipeline">Pipeline</a>
+      <a href="#code">Circuits as code</a>
+      <a href="#start">Get started</a>
+    </div>
+    <div class="nav-right">
+      <a class="btn small gh" href="#start">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        GitHub
+      </a>
+      <a class="btn small primary" href="#start">Get started</a>
+    </div>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <div class="eyebrow rise"><b>New</b> aipcb Studio: a live board view with an AI copilot</div>
+    <h1 class="rise">Design circuit boards in Python. <em>Watch the AI do the work.</em></h1>
+    <p class="lede rise">aipcb turns a SKiDL circuit into a routed, checked KiCad board and the files to order it. aipcb Studio shows the board live: select a part, ask the AI to explain or change it, and see every step it takes.</p>
+    <div class="cta rise">
+      <a class="btn primary" href="#start">Get started
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 10h11M11 5l5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </a>
+      <a class="btn gh" href="#start">
+        <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+        View the source
+      </a>
+    </div>
+    <div class="shot rise">
+      <div class="bar"><i></i><i></i><i></i><span>aipcb Studio · example_ldo</span></div>
+      <img src="assets/hero.webp" width="1600" height="960" alt="aipcb Studio: Copilot on the left explaining U1, the PCB in the middle with U1 selected, and the parts list with U1's details on the right" fetchpriority="high">
+    </div>
+    <div class="strip rise">
+      <span>SKiDL circuits</span>
+      <span>KiCad 10 boards</span>
+      <span>Freerouting autorouter</span>
+      <span>ERC and DRC on every change</span>
+      <span>JLCPCB BOM and placement</span>
+    </div>
+  </div>
+</header>
+
+<section id="studio">
+  <div class="wrap">
+    <div class="kicker rise">aipcb Studio</div>
+    <h2 class="rise">A desktop app for working on a board together with an AI.</h2>
+    <p class="intro rise">Written in Rust. The board, the 3D model, the circuit code and the AI sit in one window, and every action has a button you can always see.</p>
+
+    <div class="rows">
+      <div class="row">
+        <div class="text rise">
+          <h3>Watch every step it takes</h3>
+          <p>Ask in the Copilot. While the AI works, each file it reads or edits and each build, route and check shows up live. When it's done, the steps fold into one line you can open again.</p>
+          <ul>
+            <li>Parts named in a reply become chips that select them on the board</li>
+            <li>Suggested next prompts follow every answer</li>
+            <li>Stop ends the AI and everything it started, right away</li>
+          </ul>
+        </div>
+        <div class="frame tall rise"><img src="assets/copilot.webp" width="408" height="1040" loading="lazy" alt="The Copilot panel: a reply about U1, a folded list of tool steps, suggested prompts and the message box"></div>
+      </div>
+
+      <div class="row flip">
+        <div class="text rise">
+          <h3>Point at a part, ask about it</h3>
+          <p>Click a part on the board, in 3D or in the parts list and it goes into the Copilot as context. Inspect shows its value, footprint, LCSC number and the net on each pad. Click a trace to light up its whole net.</p>
+          <ul>
+            <li>Explain, Change, Review and Zoom on every selection</li>
+            <li>Net names on traces and pad numbers on pads as you zoom in</li>
+            <li>Right-click any part for more actions</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/net.webp" width="1600" height="960" loading="lazy" alt="The +3V3 net highlighted on the PCB with C2 selected and its details in the Inspect panel"></div>
+      </div>
+
+      <div class="row">
+        <div class="text rise">
+          <h3>Live 3D you can fly around</h3>
+          <p>The real board, exported from KiCad with every part model and rendered on your GPU. Orbit, pan and zoom, explode the layers or see through the board. Double-click a part to fly to it.</p>
+          <ul>
+            <li>Updates by itself when the board changes</li>
+            <li>Selection is shared with the 2D view and the Copilot</li>
+            <li>Ray-traced photo renders one click away</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/3d.webp" width="1600" height="960" loading="lazy" alt="The live 3D view of the example board with the regulator U1 highlighted"></div>
+      </div>
+
+      <div class="row flip">
+        <div class="text rise">
+          <h3>Claude Code, or any OpenAI-compatible model</h3>
+          <p>Use Claude Code with your own login, or point Studio at a local or cloud model. Local servers are found on their usual ports. Picking one fetches its models, chooses a strong default and tests tool calling.</p>
+          <ul>
+            <li>Ollama, LM Studio, llama.cpp, vLLM, Jan and more on your machine</li>
+            <li>OpenAI, OpenRouter, Groq, Gemini, Mistral, DeepSeek and others in the cloud</li>
+            <li>Models without tool calling still work for chat</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/connect.webp" width="1600" height="960" loading="lazy" alt="The AI connections window: Ollama connected with qwen3-coder and tool calling working, other local servers listed"></div>
+      </div>
+
+      <div class="row">
+        <div class="text rise">
+          <h3>The circuit is code</h3>
+          <p>Every board starts as a short Python file: parts, values, footprints, LCSC numbers and connections. The Code tab shows it next to the board. The AI edits that file, and so can you.</p>
+          <ul>
+            <li>Open it in your editor or ask the AI to review it</li>
+            <li>Build from the same view</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/code.webp" width="1600" height="960" loading="lazy" alt="The Code tab showing circuits/example_ldo.py with syntax colouring, and the nets list on the right"></div>
+      </div>
+
+      <div class="row flip">
+        <div class="text rise">
+          <h3>Everything one keystroke away</h3>
+          <p>Press <kbd>Ctrl</kbd> <kbd>K</kbd> to run a pipeline step, jump to a part or net, switch AI backend, or just type a question.</p>
+        </div>
+        <div class="frame rise"><img src="assets/palette.webp" width="1600" height="960" loading="lazy" alt="The command palette listing build, check, render, export and navigation commands"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="pipeline">
+  <div class="wrap">
+    <div class="kicker rise">The pipeline</div>
+    <h2 class="rise">From a Python file to a board you can order.</h2>
+    <p class="intro rise">Every step is a script, so the AI can run it, read the result and fix what's wrong. Studio runs the same scripts from its buttons.</p>
+    <div class="pipe">
+      <div class="step rise"><h4>Write</h4><p>Parts, values, footprints and connections in SKiDL.</p><code>circuits/<span class="nw">&lt;board&gt;.py</span></code></div>
+      <div class="step rise"><h4>Build</h4><p>ERC, netlist, schematic, and a KiCad board with parts placed.</p><code>build.py <span class="nw">--place</span></code></div>
+      <div class="step rise"><h4>Route</h4><p>Freerouting routes what's missing and pours ground.</p><code>autoroute.py <span class="nw">--pour GND</span></code></div>
+      <div class="step rise"><h4>Check</h4><p>KiCad DRC with a short summary and a full JSON report.</p><code>check.py</code></div>
+      <div class="step rise"><h4>Render</h4><p>Top, bottom and 3D pictures, plus layout SVGs.</p><code>render.py</code></div>
+      <div class="step rise"><h4>Order</h4><p>Gerbers, drill, BOM and placement for JLCPCB. Only when DRC passes.</p><code>fab.py</code></div>
+    </div>
+  </div>
+</section>
+
+<section id="code">
+  <div class="wrap">
+    <div class="kicker rise">Circuits as code</div>
+    <h2 class="rise">A board is a Python file.</h2>
+    <div class="split">
+      <div class="notes">
+        <div class="note rise"><h4>Easy to read, easy to check</h4><p>A circuit fits on one screen. Diffs show exactly what changed, and the AI can verify every pin against the datasheet.</p></div>
+        <div class="note rise"><h4>Placement next to the circuit</h4><p>Positions are millimetres from the board's corner. Rebuilds keep your routing and anything you moved in KiCad.</p></div>
+        <div class="note rise"><h4>Ready for assembly</h4><p>Add an LCSC number to a part and it lands in the JLCPCB BOM.</p></div>
+      </div>
+      <pre class="code rise"><span class="head"><span>circuits/example_ldo.py</span><span>SKiDL</span></span><code class="body"><span class="s">"""Example board: 5 V in -&gt; AMS1117-3.3 LDO -&gt; 3.3 V, with a power LED."""</span>
+<span class="k">from</span> skidl <span class="k">import</span> POWER, Net, Part
+
+BOARD = {<span class="s">"width"</span>: <span class="n">30</span>, <span class="s">"height"</span>: <span class="n">20</span>}  <span class="c"># mm</span>
+PLACEMENT = {<span class="s">"U1"</span>: [<span class="n">15</span>, <span class="n">9</span>, <span class="n">0</span>], <span class="s">"C1"</span>: [<span class="n">9</span>, <span class="n">14</span>, <span class="n">90</span>], <span class="s">"C2"</span>: [<span class="n">21</span>, <span class="n">14</span>, <span class="n">90</span>]}
+
+vin, v33, gnd = <span class="f">Net</span>(<span class="s">"+5V"</span>), <span class="f">Net</span>(<span class="s">"+3V3"</span>), <span class="f">Net</span>(<span class="s">"GND"</span>)
+vin.drive = POWER  <span class="c"># driven from the external supply</span>
+
+u1 = <span class="f">Part</span>(<span class="s">"Regulator_Linear"</span>, <span class="s">"AMS1117-3.3"</span>, lcsc=<span class="s">"C6186"</span>,
+          footprint=<span class="s">"Package_TO_SOT_SMD:SOT-223-3_TabPin2"</span>)
+c_in = <span class="f">Part</span>(<span class="s">"Device"</span>, <span class="s">"C"</span>, value=<span class="s">"10uF"</span>, lcsc=<span class="s">"C15850"</span>,
+            footprint=<span class="s">"Capacitor_SMD:C_0805_2012Metric"</span>)
+
+vin += u1[<span class="s">"VI"</span>], c_in[<span class="n">1</span>]
+gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></pre>
+    </div>
+
+    <div class="grid">
+      <div class="card rise">
+        <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 10s3-6 8-6 8 6 8 6-3 6-8 6-8-6-8-6z"/><circle cx="10" cy="10" r="2.5"/></svg></div>
+        <h4>You see what it does</h4>
+        <p>Every edit, build and check is in the Copilot with its output. Nothing happens off screen.</p>
+      </div>
+      <div class="card rise">
+        <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="5" width="10" height="10" rx="2"/></svg></div>
+        <h4>Stop means stop</h4>
+        <p>Stop ends the AI and every process it started. The board stays as it was at that moment.</p>
+      </div>
+      <div class="card rise">
+        <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="7"/><path d="M10 6v4.5M10 13.5v.01" stroke-linecap="round"/></svg></div>
+        <h4>Checks you can click</h4>
+        <p>Click a DRC issue and the board glides to it with the parts selected. One button asks the AI to fix them all.</p>
+      </div>
+      <div class="card rise">
+        <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h14M3 10h14M3 14h9"/></svg></div>
+        <h4>Your KiCad project</h4>
+        <p>Open the board in KiCad any time, move parts or route traces by hand. Rebuilds keep your changes.</p>
+      </div>
+      <div class="card rise">
+        <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="14" height="12" rx="2"/><path d="M3 8h14"/></svg></div>
+        <h4>Every button visible</h4>
+        <p>Build, Route, Check, Render and Export are always on screen, down to the smallest window size.</p>
+      </div>
+      <div class="card rise">
+        <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7l6-3 6 3v6l-6 3-6-3z"/><path d="M4 7l6 3 6-3M10 10v6"/></svg></div>
+        <h4>Ready to order</h4>
+        <p>Gerbers, drill files, BOM and placement in JLCPCB's format, only once the design rules pass.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="start">
+  <div class="wrap">
+    <div class="kicker rise">Get started</div>
+    <h2 class="rise">Build the example board in a few minutes.</h2>
+    <div class="start">
+      <div class="reqs rise">
+        <h4>You need</h4>
+        <ul>
+          <li><b>Windows 10 or 11</b><span>The tools and Studio are tested there.</span></li>
+          <li><b>KiCad 10</b><span>Board files, DRC, renders and 3D export.</span></li>
+          <li><b>uv</b><span>Runs the Python pipeline and installs SKiDL.</span></li>
+          <li><b>Freerouting CLI 2.6</b><span>For autorouting. No Java needed.</span></li>
+          <li><b>Rust</b><span>To build aipcb Studio.</span></li>
+          <li><b>An AI</b><span>Claude Code with your login, or any OpenAI-compatible endpoint.</span></li>
+        </ul>
+      </div>
+      <div class="steps">
+        <div class="cmd rise">
+          <h4><i>1</i>Get the code and build the example</h4>
+          <div class="term"><pre><code><span class="p">&gt; </span><span id="clone">git clone https://github.com/OWNER/aipcb.git</span>
+<span class="p">&gt; </span>cd aipcb
+<span class="p">&gt; </span>uv run tools/build.py example_ldo --place
+<span class="p">&gt; </span>uv run tools/autoroute.py example_ldo --pour GND
+<span class="p">&gt; </span>uv run tools/check.py example_ldo</code></pre><button class="btn small copy" type="button">Copy</button></div>
+        </div>
+        <div class="cmd rise">
+          <h4><i>2</i>Build and open aipcb Studio</h4>
+          <div class="term"><pre><code><span class="p">&gt; </span>cd studio
+<span class="p">&gt; </span>cargo build --release
+<span class="p">&gt; </span>.\target\release\aipcb-studio.exe</code></pre><button class="btn small copy" type="button">Copy</button></div>
+        </div>
+        <div class="cmd rise">
+          <h4><i>3</i>Connect an AI</h4>
+          <div class="term"><pre><code><span class="p">&gt; </span>irm https://claude.ai/install.ps1 | iex
+<span class="p">&gt; </span>claude</code></pre><button class="btn small copy" type="button">Copy</button>
+            <p class="after">Run <code>claude</code> once to sign in. Or skip this and pick a local model under Connections in Studio: running servers show up by themselves.</p></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <a class="brand" href="#top">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#48d08c"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#0d0d0e" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#0d0d0e" stroke-width="2"/></svg>
+      aipcb
+    </a>
+    <span class="grow">Built on SKiDL, KiCad and Freerouting.</span>
+    <a href="#studio">Studio</a>
+    <a href="#pipeline">Pipeline</a>
+    <a href="#start">Get started</a>
+    <a class="gh" href="#start">GitHub</a>
+  </div>
+</footer>
+
+<div class="lb" id="lb" role="dialog" aria-label="Screenshot"><img alt=""></div>
+
+<script>
+  // Link to the repository this page is served from (owner.github.io/repo -> github.com/owner/repo).
+  (function () {
+    var h = location.hostname, m = h.match(/^([^.]+)\.github\.io$/);
+    if (!m) return;
+    var owner = m[1], repo = location.pathname.split('/').filter(Boolean)[0] || (owner + '.github.io');
+    var url = 'https://github.com/' + owner + '/' + repo;
+    document.querySelectorAll('a.gh').forEach(function (a) { a.href = url; });
+    var c = document.getElementById('clone');
+    if (c) c.textContent = 'git clone ' + url + '.git';
+  })();
+
+  // Copy buttons: copy the commands without the prompts.
+  document.querySelectorAll('.term .copy').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var code = b.parentElement.querySelector('code').cloneNode(true);
+      code.querySelectorAll('.p').forEach(function (p) { p.remove(); });
+      navigator.clipboard.writeText(code.textContent.trim()).then(function () {
+        b.textContent = 'Copied';
+        setTimeout(function () { b.textContent = 'Copy'; }, 1400);
+      });
+    });
+  });
+
+  // Click a screenshot to see it full size.
+  var lb = document.getElementById('lb'), lbImg = lb.querySelector('img');
+  document.querySelectorAll('.shot img, .frame img').forEach(function (img) {
+    img.addEventListener('click', function () { lbImg.src = img.src; lbImg.alt = img.alt; lb.classList.add('open'); });
+  });
+  lb.addEventListener('click', function () { lb.classList.remove('open'); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') lb.classList.remove('open'); });
+
+  // Fade sections in as they scroll into view.
+  var io = 'IntersectionObserver' in window ? new IntersectionObserver(function (es) {
+    es.forEach(function (e) { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } });
+  }, { rootMargin: '0px 0px -8% 0px' }) : null;
+  document.querySelectorAll('.rise').forEach(function (el) { io ? io.observe(el) : el.classList.add('in'); });
+</script>
+</body>
+</html>

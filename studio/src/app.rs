@@ -571,6 +571,9 @@ impl Studio {
     }
 
     fn toast(&mut self, text: impl Into<String>, color: Color32) {
+        if std::env::var("AIPCB_QUIET").is_ok() {
+            return; // test hook: no toasts in screenshots
+        }
         self.toasts.push((text.into(), color, Instant::now()));
         if self.toasts.len() > 5 {
             self.toasts.remove(0);

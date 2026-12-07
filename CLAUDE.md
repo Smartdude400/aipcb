@@ -59,7 +59,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
 - Test hooks (env vars): `AIPCB_CONFIG=<json>`, `AIPCB_ENDPOINT=ollama` (select and auto-configure at startup;
   `AIPCB_ASK` then waits for it), `AIPCB_CONNECT=1`, `AIPCB_PALETTE=<query>`, `AIPCB_EXPLODE=1`, and: `AIPCB_SCREENSHOT=<png>` saves the window and quits; `AIPCB_SELECT=U1,C2`, `AIPCB_NET`,
   `AIPCB_TAB=schematic|code|3d`, `AIPCB_RIGHT=objects|nets|checks`, `AIPCB_RUN=check`, `AIPCB_ASK=...`,
-  `AIPCB_DEMO_CHAT=1`, `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds). Use these
+  `AIPCB_DEMO_CHAT=1`, `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts). Use these
   to check UI changes visually. Screen control can't attach to the dev build.
 - egui 0.38 API notes: `App::ui(&mut self, ui, frame)`; `egui::Panel::left/right/top/bottom(..).show(ui, ..)`;
   `Frame::new()`; integer `Margin`/`CornerRadius`; `ctx.style_mut_of(Theme::Dark, ..)`. Load local images
