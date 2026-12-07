@@ -1,0 +1,7 @@
+[project]
+name = "aipcb"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "skidl>=3.0.0",
+]

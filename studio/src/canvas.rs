@@ -1,0 +1,630 @@
+//! Interactive PCB view: pan/zoom, layers, selection, net highlight, DRC markers.
+
+use crate::model::{Drc, P, View};
+use crate::theme::{self, with_alpha};
+use egui::{Color32, Mesh, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use std::collections::BTreeSet;
+
+/// Triangulated polygon in board millimetres.
+#[derive(Clone, Default)]
+pub struct Tess {
+    pub pts: Vec<P>,
+    pub idx: Vec<u32>,
+}
+
+impl Tess {
+    pub fn new(poly: &[P]) -> Self {
+        if poly.len() < 3 {
+            return Self::default();
+        }
+        let flat: Vec<f64> = poly.iter().flat_map(|p| [p[0] as f64, p[1] as f64]).collect();
+        let idx = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
+        Self { pts: poly.to_vec(), idx: idx.into_iter().map(|i| i as u32).collect() }
+    }
+}
+
+/// Geometry derived from a View once per load.
+#[derive(Default)]
+pub struct Cache {
+    pub outline: Vec<Tess>,
+    pub zones: Vec<(String, String, Vec<Tess>)>, // layer, net, polys
+    pub pads: Vec<Vec<Tess>>,                  // per footprint, per pad
+}
+
+impl Cache {
+    pub fn build(v: &View) -> Self {
+        Self {
+            outline: v.outline.iter().map(|o| Tess::new(o)).collect(),
+            zones: v
+                .zones
+                .iter()
+                .map(|z| (z.layer.clone(), z.net.clone(), z.polys.iter().map(|p| Tess::new(p)).collect()))
+                .collect(),
+            pads: v.footprints.iter().map(|f| f.pads.iter().map(|p| Tess::new(&p.poly)).collect()).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Layers {
+    pub top: bool,
+    pub bottom: bool,
+    pub zones: bool,
+    pub silk: bool,
+    pub ratsnest: bool,
+    pub drc: bool,
+}
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self { top: true, bottom: true, zones: true, silk: true, ratsnest: true, drc: true }
+    }
+}
+
+pub struct Camera {
+    pub center: P,
+    pub scale: f32, // px per mm
+    /// Where the camera is gliding to (smooth transitions).
+    pub goal: Option<(P, f32)>,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self { center: [0.0, 0.0], scale: 20.0, goal: None }
+    }
+}
+
+impl Camera {
+    pub fn to_screen(&self, rect: Rect, p: P) -> Pos2 {
+        let c = rect.center();
+        Pos2::new(c.x + (p[0] - self.center[0]) * self.scale, c.y + (p[1] - self.center[1]) * self.scale)
+    }
+    pub fn to_board(&self, rect: Rect, s: Pos2) -> P {
+        let c = rect.center();
+        [self.center[0] + (s.x - c.x) / self.scale, self.center[1] + (s.y - c.y) / self.scale]
+    }
+    /// Glide to fit `bbox`.
+    pub fn fit(&mut self, rect: Rect, bbox: [f32; 4], margin: f32) {
+        let (c, s) = (self.center, self.scale);
+        self.fit_now(rect, bbox, margin);
+        self.goal = Some((self.center, self.scale));
+        self.center = c;
+        self.scale = s;
+    }
+    /// Glide to centre on `p` at least at `scale`.
+    pub fn glide_to(&mut self, p: P, scale: f32) {
+        self.goal = Some((p, scale));
+    }
+    pub fn fit_now(&mut self, rect: Rect, bbox: [f32; 4], margin: f32) {
+        let w = (bbox[2] - bbox[0]).max(1.0);
+        let h = (bbox[3] - bbox[1]).max(1.0);
+        self.center = [(bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0];
+        self.scale = ((rect.width() - margin * 2.0) / w).min((rect.height() - margin * 2.0) / h).clamp(0.5, 400.0);
+    }
+}
+
+/// What the canvas reports back to the app each frame.
+#[derive(Default)]
+pub struct CanvasOut {
+    pub clicked_ref: Option<(String, bool)>, // (ref, additive)
+    pub clicked_net: Option<String>,
+    pub clicked_empty: bool,
+    pub double_clicked_ref: Option<String>,
+    pub hovered: Option<String>,
+    pub hovered_net: Option<String>,
+    pub response: Option<egui::Response>,
+}
+
+pub struct CanvasState<'a> {
+    pub view: &'a View,
+    pub cache: &'a Cache,
+    pub drc: Option<&'a Drc>,
+    pub cam: &'a mut Camera,
+    pub layers: Layers,
+    pub selection: &'a BTreeSet<String>,
+    pub ai_focus: &'a BTreeSet<String>,
+    pub hl_net: Option<&'a str>,
+    pub focus_marker: Option<P>,
+    pub time: f64,
+}
+
+fn point_in_poly(p: P, poly: &[P]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n.wrapping_sub(1);
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[j]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1] + 1e-12) + a[0] {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn dist_to_seg(p: P, a: P, b: P) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    let (cx, cy) = (a[0] + t * dx, a[1] + t * dy);
+    ((p[0] - cx).powi(2) + (p[1] - cy).powi(2)).sqrt()
+}
+
+fn add_tess(mesh: &mut Mesh, t: &Tess, cam: &Camera, rect: Rect, color: Color32) {
+    if t.idx.is_empty() {
+        return;
+    }
+    let base = mesh.vertices.len() as u32;
+    for p in &t.pts {
+        mesh.colored_vertex(cam.to_screen(rect, *p), color);
+    }
+    for tri in t.idx.chunks_exact(3) {
+        mesh.add_triangle(base + tri[0], base + tri[1], base + tri[2]);
+    }
+}
+
+fn polyline(painter: &egui::Painter, cam: &Camera, rect: Rect, pts: &[P], stroke: Stroke) {
+    if pts.len() < 2 {
+        return;
+    }
+    let v: Vec<Pos2> = pts.iter().map(|p| cam.to_screen(rect, *p)).collect();
+    painter.add(Shape::line(v, stroke));
+}
+
+fn thick_line(painter: &egui::Painter, cam: &Camera, rect: Rect, pts: &[P], width_mm: f32, color: Color32) {
+    let w = (width_mm * cam.scale).max(1.0);
+    for seg in pts.windows(2) {
+        let a = cam.to_screen(rect, seg[0]);
+        let b = cam.to_screen(rect, seg[1]);
+        painter.line_segment([a, b], Stroke::new(w, color));
+        if w > 2.5 {
+            painter.circle_filled(a, w / 2.0, color);
+            painter.circle_filled(b, w / 2.0, color);
+        }
+    }
+}
+
+pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
+    let mut out = CanvasOut::default();
+    let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+    let rect = resp.rect;
+    let cam = st.cam;
+
+    // ---- input: zoom about cursor, pan with any drag
+    if let Some(hp) = resp.hover_pos() {
+        let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = zoom * (scroll * 0.0018).exp();
+        if (factor - 1.0).abs() > 1e-4 {
+            cam.goal = None;
+            let before = cam.to_board(rect, hp);
+            cam.scale = (cam.scale * factor).clamp(0.5, 600.0);
+            let after = cam.to_board(rect, hp);
+            cam.center[0] += before[0] - after[0];
+            cam.center[1] += before[1] - after[1];
+        }
+    }
+    if resp.dragged() {
+        let d = resp.drag_delta();
+        cam.center[0] -= d.x / cam.scale;
+        cam.center[1] -= d.y / cam.scale;
+        cam.goal = None;
+    }
+    // ---- smooth camera transitions (fit, zoom to part, jump to DRC marker)
+    if let Some((c, s)) = cam.goal {
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        let k = 1.0 - (-dt * 10.0).exp();
+        // interpolate zoom in log space so it feels even
+        let ls = cam.scale.ln() + (s.ln() - cam.scale.ln()) * k;
+        cam.scale = ls.exp();
+        cam.center[0] += (c[0] - cam.center[0]) * k;
+        cam.center[1] += (c[1] - cam.center[1]) * k;
+        let close = (cam.center[0] - c[0]).abs() * cam.scale < 0.5 && (cam.center[1] - c[1]).abs() * cam.scale < 0.5 && (cam.scale / s - 1.0).abs() < 0.002;
+        if close {
+            cam.center = c;
+            cam.scale = s;
+            cam.goal = None;
+        }
+        ui.ctx().request_repaint();
+    }
+
+    // ---- background: fine line grid, every 5th line brighter
+    painter.rect_filled(rect, 0.0, theme::BG);
+    let step_mm = [0.5f32, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0]
+        .into_iter()
+        .find(|s| s * cam.scale >= 14.0)
+        .unwrap_or(100.0);
+    let tl = cam.to_board(rect, rect.min);
+    let br = cam.to_board(rect, rect.max);
+    let minor = Stroke::new(1.0, with_alpha(Color32::WHITE, 9));
+    let major = Stroke::new(1.0, with_alpha(Color32::WHITE, 20));
+    let mut i = (tl[0] / step_mm).floor() as i64;
+    while (i as f32) * step_mm <= br[0] {
+        let x = cam.to_screen(rect, [i as f32 * step_mm, 0.0]).x.round() + 0.5;
+        painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], if i % 5 == 0 { major } else { minor });
+        i += 1;
+    }
+    let mut j = (tl[1] / step_mm).floor() as i64;
+    while (j as f32) * step_mm <= br[1] {
+        let y = cam.to_screen(rect, [0.0, j as f32 * step_mm]).y.round() + 0.5;
+        painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], if j % 5 == 0 { major } else { minor });
+        j += 1;
+    }
+
+    let v = st.view;
+    let hl = st.hl_net.filter(|n| !n.is_empty());
+    let dim = |net: &str, c: Color32| -> Color32 {
+        match hl {
+            Some(h) if h != net => with_alpha(c, (c.a() as f32 * 0.25) as u8),
+            _ => c,
+        }
+    };
+
+    // ---- substrate
+    let mut sub = Mesh::default();
+    for t in &st.cache.outline {
+        add_tess(&mut sub, t, cam, rect, theme::SUBSTRATE);
+    }
+    painter.add(Shape::mesh(sub));
+
+    // ---- copper, drawn bottom first
+    let layer_order: Vec<(&str, bool, Color32)> =
+        vec![("B", st.layers.bottom, theme::CU_BOT), ("F", st.layers.top, theme::CU_TOP)];
+    for (layer, visible, color) in &layer_order {
+        if !visible {
+            continue;
+        }
+        if st.layers.zones {
+            let mut m = Mesh::default();
+            for (zl, net, polys) in &st.cache.zones {
+                if zl == layer {
+                    // Low alpha: overlapping top/bottom pours should read as dark copper, not a colour wash.
+                    let base = if *layer == "F" { 34 } else { 20 };
+                    let c = dim(net, with_alpha(*color, if hl == Some(net.as_str()) { 95 } else { base }));
+                    for t in polys {
+                        add_tess(&mut m, t, cam, rect, c);
+                    }
+                }
+            }
+            painter.add(Shape::mesh(m));
+        }
+        for t in v.tracks.iter().filter(|t| t.layer == *layer) {
+            let c = if hl == Some(t.net.as_str()) { brighten(*color) } else { dim(&t.net, *color) };
+            thick_line(&painter, cam, rect, &t.pts, t.w, c);
+        }
+    }
+    // ---- current flowing along the highlighted net: marching dots
+    if let Some(h) = hl {
+        let spacing = 1.6f32;
+        let phase = (st.time as f32 * 2.4).rem_euclid(spacing);
+        for t in v.tracks.iter().filter(|t| t.net == h) {
+            let visible = (t.layer == "F" && st.layers.top) || (t.layer == "B" && st.layers.bottom);
+            if !visible {
+                continue;
+            }
+            let r = (t.w * cam.scale * 0.32).clamp(1.2, 4.0);
+            let mut carry = phase;
+            for seg in t.pts.windows(2) {
+                let (a, b) = (seg[0], seg[1]);
+                let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+                let mut d = carry;
+                while d < len {
+                    let k = d / len;
+                    let p = [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+                    let sp = cam.to_screen(rect, p);
+                    painter.circle_filled(sp, r * 1.9, with_alpha(Color32::WHITE, 40));
+                    painter.circle_filled(sp, r, with_alpha(Color32::WHITE, 230));
+                    d += spacing;
+                }
+                carry = d - len;
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+
+    // ---- net names along the longest straight run of each track
+    for t in &v.tracks {
+        let visible = (t.layer == "F" && st.layers.top) || (t.layer == "B" && st.layers.bottom);
+        let w_px = t.w * cam.scale;
+        if !visible || t.net.is_empty() || w_px < 8.0 || t.pts.len() < 2 {
+            continue;
+        }
+        let Some(seg) = t.pts.windows(2).max_by(|a, b| seg_len(a).total_cmp(&seg_len(b))) else { continue };
+        let (a, b) = (cam.to_screen(rect, seg[0]), cam.to_screen(rect, seg[1]));
+        let font = egui::FontId::proportional((w_px * 0.8).clamp(8.5, 12.0));
+        let col = if hl.is_some_and(|h| h != t.net) { with_alpha(Color32::WHITE, 50) } else { with_alpha(Color32::WHITE, 215) };
+        let galley = painter.layout_no_wrap(t.net.clone(), font, col);
+        let len = (b - a).length();
+        if len < galley.size().x + 14.0 || !rect.contains(a.lerp(b, 0.5)) {
+            continue;
+        }
+        let mut ang = (b.y - a.y).atan2(b.x - a.x);
+        if ang > std::f32::consts::FRAC_PI_2 + 0.01 || ang < -std::f32::consts::FRAC_PI_2 - 0.01 {
+            ang += std::f32::consts::PI; // keep text upright
+        }
+        let c = a.lerp(b, 0.5);
+        let half = galley.size() / 2.0;
+        let (s, co) = ang.sin_cos();
+        let off = Vec2::new(-half.x * co + half.y * s, -half.x * s - half.y * co);
+        painter.add(egui::epaint::TextShape::new(c + off, galley, col).with_angle(ang));
+    }
+
+    // ---- pads
+    let mut pad_mesh = Mesh::default();
+    for (fi, f) in v.footprints.iter().enumerate() {
+        for (pi, pad) in f.pads.iter().enumerate() {
+            let on_visible = (pad.layers.contains('F') && st.layers.top) || (pad.layers.contains('B') && st.layers.bottom);
+            if !on_visible {
+                continue;
+            }
+            let base = if pad.layers == "B" { brighten(theme::CU_BOT) } else { theme::PAD };
+            let c = if hl.is_some() && hl == Some(pad.net.as_str()) { Color32::WHITE } else { dim(&pad.net, base) };
+            if let Some(t) = st.cache.pads.get(fi).and_then(|p| p.get(pi)) {
+                add_tess(&mut pad_mesh, t, cam, rect, c);
+            }
+        }
+    }
+    painter.add(Shape::mesh(pad_mesh));
+    for f in &v.footprints {
+        for pad in &f.pads {
+            if pad.drill > 0.0 {
+                painter.circle_filled(cam.to_screen(rect, pad.pos), pad.drill * cam.scale / 2.0, theme::BG);
+            }
+        }
+    }
+    for via in &v.vias {
+        let p = cam.to_screen(rect, via.pos);
+        painter.circle_filled(p, via.d * cam.scale / 2.0, dim(&via.net, Color32::from_rgb(200, 200, 210)));
+        painter.circle_filled(p, via.drill * cam.scale / 2.0, theme::BG);
+    }
+
+    // ---- pad numbers once pads are big enough to read
+    for f in &v.footprints {
+        for pad in &f.pads {
+            let on_visible = (pad.layers.contains('F') && st.layers.top) || (pad.layers.contains('B') && st.layers.bottom);
+            if !on_visible || pad.num.is_empty() || pad.poly.len() < 3 {
+                continue;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for q in &pad.poly {
+                x0 = x0.min(q[0]);
+                y0 = y0.min(q[1]);
+                x1 = x1.max(q[0]);
+                y1 = y1.max(q[1]);
+            }
+            let px = (x1 - x0).min(y1 - y0) * cam.scale;
+            if px < 13.0 {
+                continue;
+            }
+            let size = (px * 0.45).clamp(8.0, 15.0);
+            let pos = cam.to_screen(rect, [(x0 + x1) / 2.0, (y0 + y1) / 2.0]);
+            painter.text(pos, egui::Align2::CENTER_CENTER, &pad.num, egui::FontId::proportional(size), Color32::from_black_alpha(190));
+        }
+    }
+
+    // ---- silkscreen / fab
+    if st.layers.silk {
+        for f in &v.footprints {
+            let back = f.side == "B";
+            if (back && !st.layers.bottom) || (!back && !st.layers.top) {
+                continue;
+            }
+            for g in &f.graphics {
+                let is_silk = g.layer.contains("Silkscreen");
+                let c = if is_silk { with_alpha(theme::SILK, if back { 90 } else { 200 }) } else { with_alpha(theme::FAB, 110) };
+                polyline(&painter, cam, rect, &g.pts, Stroke::new((g.w * cam.scale).clamp(0.6, 3.0), c));
+            }
+        }
+        for g in &v.graphics {
+            polyline(&painter, cam, rect, &g.pts, Stroke::new((g.w * cam.scale).clamp(0.6, 3.0), with_alpha(theme::SILK, 200)));
+        }
+    }
+
+    // ---- board edge
+    for o in &v.outline {
+        let mut pts = o.clone();
+        if let Some(f) = o.first() {
+            pts.push(*f);
+        }
+        polyline(&painter, cam, rect, &pts, Stroke::new(2.0, theme::EDGE));
+    }
+
+    // ---- board name and size above the outline
+    {
+        let p = cam.to_screen(rect, [v.bbox[2], v.bbox[1]]);
+        let label = format!("{}   {:.1} × {:.1} mm", v.name, v.bbox[2] - v.bbox[0], v.bbox[3] - v.bbox[1]);
+        painter.text(p + Vec2::new(0.0, -10.0), egui::Align2::RIGHT_BOTTOM, label, egui::FontId::proportional(12.5), theme::TEXT_DIM);
+    }
+
+    // ---- ratsnest (unrouted connections from DRC)
+    if st.layers.ratsnest {
+        if let Some(drc) = st.drc {
+            for u in &drc.unconnected_items {
+                let ps: Vec<P> = u.items.iter().filter_map(|i| i.pos.map(|p| [p.x, p.y])).collect();
+                if ps.len() >= 2 {
+                    dashed(&painter, cam.to_screen(rect, ps[0]), cam.to_screen(rect, ps[1]), with_alpha(Color32::WHITE, 170));
+                }
+            }
+        }
+    }
+
+    // ---- hover / hit test
+    let pointer = resp.hover_pos().map(|p| cam.to_board(rect, p));
+    let mut hover_fp: Option<usize> = None;
+    let mut hover_net: Option<String> = None;
+    if let Some(p) = pointer {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, f) in v.footprints.iter().enumerate() {
+            if (f.side == "B" && !st.layers.bottom) || (f.side != "B" && !st.layers.top) {
+                continue;
+            }
+            let hit = if f.courtyard.len() >= 3 {
+                point_in_poly(p, &f.courtyard)
+            } else {
+                p[0] >= f.bbox[0] && p[0] <= f.bbox[2] && p[1] >= f.bbox[1] && p[1] <= f.bbox[3]
+            };
+            if hit {
+                let area = (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]);
+                if best.map_or(true, |(_, a)| area < a) {
+                    best = Some((i, area));
+                }
+            }
+        }
+        hover_fp = best.map(|b| b.0);
+        // pads first, then tracks, for net hover
+        'outer: for f in &v.footprints {
+            for pad in &f.pads {
+                if !pad.net.is_empty() && pad.poly.len() >= 3 && point_in_poly(p, &pad.poly) {
+                    hover_net = Some(pad.net.clone());
+                    break 'outer;
+                }
+            }
+        }
+        if hover_net.is_none() {
+            for t in &v.tracks {
+                if t.pts.windows(2).any(|s| dist_to_seg(p, s[0], s[1]) <= t.w / 2.0 + 2.0 / cam.scale) {
+                    hover_net = Some(t.net.clone());
+                    break;
+                }
+            }
+        }
+    }
+
+    // ---- selection & AI-focus outlines
+    let pulse = (0.5 + 0.5 * (st.time * 3.0).sin()) as f32;
+    for f in &v.footprints {
+        let selected = st.selection.contains(&f.reference);
+        let focused = st.ai_focus.contains(&f.reference);
+        if !selected && !focused {
+            continue;
+        }
+        let ring = if f.courtyard.len() >= 3 { f.courtyard.clone() } else { bbox_poly(f.bbox) };
+        let mut pts: Vec<Pos2> = ring.iter().map(|p| cam.to_screen(rect, *p)).collect();
+        if let Some(first) = pts.first().copied() {
+            pts.push(first);
+        }
+        if selected {
+            painter.add(Shape::convex_polygon(pts.clone(), with_alpha(theme::SELECT, 28), Stroke::NONE));
+            painter.add(Shape::line(pts.clone(), Stroke::new(2.0, theme::SELECT)));
+        }
+        if focused {
+            let a = (90.0 + 120.0 * pulse) as u8;
+            painter.add(Shape::line(pts, Stroke::new(2.5, with_alpha(theme::ACCENT, a))));
+        }
+    }
+    if let Some(i) = hover_fp {
+        let f = &v.footprints[i];
+        if !st.selection.contains(&f.reference) {
+            let ring = if f.courtyard.len() >= 3 { f.courtyard.clone() } else { bbox_poly(f.bbox) };
+            let mut pts: Vec<Pos2> = ring.iter().map(|p| cam.to_screen(rect, *p)).collect();
+            if let Some(first) = pts.first().copied() {
+                pts.push(first);
+            }
+            painter.add(Shape::line(pts, Stroke::new(1.2, with_alpha(Color32::WHITE, 150))));
+        }
+    }
+
+    // ---- reference labels
+    if st.layers.silk {
+        for f in &v.footprints {
+            if (f.side == "B" && !st.layers.bottom) || (f.side != "B" && !st.layers.top) {
+                continue;
+            }
+            let size = (f.ref_size.max(0.8) * cam.scale).clamp(0.0, 40.0);
+            if size < 7.0 {
+                continue;
+            }
+            let selected = st.selection.contains(&f.reference);
+            let pos = if f.ref_visible { f.ref_pos } else { f.pos };
+            let c = if selected { theme::SELECT } else { with_alpha(theme::SILK, if f.side == "B" { 110 } else { 230 }) };
+            painter.text(cam.to_screen(rect, pos), egui::Align2::CENTER_CENTER, &f.reference, egui::FontId::proportional(size), c);
+        }
+    }
+
+    // ---- DRC markers
+    if st.layers.drc {
+        if let Some(drc) = st.drc {
+            for vi in &drc.violations {
+                if let Some(p) = vi.first_pos() {
+                    let c = if vi.severity == "error" { theme::ERROR } else { theme::WARN };
+                    let s = cam.to_screen(rect, p);
+                    painter.circle_stroke(s, 7.0 + 3.0 * pulse, Stroke::new(2.0, c));
+                    painter.circle_filled(s, 3.0, c);
+                }
+            }
+        }
+    }
+    if let Some(p) = st.focus_marker {
+        let s = cam.to_screen(rect, p);
+        painter.circle_stroke(s, 14.0 + 6.0 * pulse, Stroke::new(2.0, theme::SELECT));
+    }
+
+    // ---- tooltip
+    if let Some(i) = hover_fp {
+        let f = &v.footprints[i];
+        out.hovered = Some(f.reference.clone());
+        let fp_short = f.footprint.split(':').next_back().unwrap_or("");
+        let net_line = hover_net.as_ref().map(|n| format!("\nnet {n}")).unwrap_or_default();
+        resp.clone().on_hover_text_at_pointer(format!("{}  {}\n{}{}", f.reference, f.value, fp_short, net_line));
+    } else if let Some(n) = &hover_net {
+        resp.clone().on_hover_text_at_pointer(format!("net {n}"));
+    }
+
+    // ---- clicks
+    if resp.clicked() {
+        let additive = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl);
+        if let Some(i) = hover_fp {
+            out.clicked_ref = Some((v.footprints[i].reference.clone(), additive));
+            out.clicked_net = hover_net.clone();
+        } else if let Some(n) = &hover_net {
+            out.clicked_net = Some(n.clone());
+        } else {
+            out.clicked_empty = true;
+        }
+    }
+    if resp.double_clicked() {
+        if let Some(i) = hover_fp {
+            out.double_clicked_ref = Some(v.footprints[i].reference.clone());
+        }
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(if resp.dragged() {
+            egui::CursorIcon::Grabbing
+        } else if hover_fp.is_some() {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        });
+    }
+    out.hovered_net = hover_net;
+    out.response = Some(resp);
+    out
+}
+
+fn seg_len(s: &[P]) -> f32 {
+    ((s[1][0] - s[0][0]).powi(2) + (s[1][1] - s[0][1]).powi(2)).sqrt()
+}
+
+fn brighten(c: Color32) -> Color32 {
+    let f = |x: u8| (x as f32 + (255.0 - x as f32) * 0.35) as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+fn bbox_poly(b: [f32; 4]) -> Vec<P> {
+    vec![[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]]]
+}
+
+fn dashed(painter: &egui::Painter, a: Pos2, b: Pos2, c: Color32) {
+    let d: Vec2 = b - a;
+    let len = d.length();
+    if len < 1.0 {
+        return;
+    }
+    let dir = d / len;
+    let (on, off) = (6.0, 4.0);
+    let mut t = 0.0;
+    while t < len {
+        let e = (t + on).min(len);
+        painter.line_segment([a + dir * t, a + dir * e], Stroke::new(1.2, c));
+        t += on + off;
+    }
+}

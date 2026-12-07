@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+build/
+studio/target/
+*.erc
+*.log
+# KiCad per-user / temporary files
+*.kicad_prl
+*-backups/
+fp-info-cache
+*.lck
+_autosave-*
+\#auto_saved_files#

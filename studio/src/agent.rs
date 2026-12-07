@@ -1,0 +1,340 @@
+//! Runs Claude Code headless (`claude -p --output-format stream-json`) in the project folder and turns
+//! its event stream into UI events, so the user can watch every tool call as it happens.
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    Session(String),
+    /// Start of a new assistant message (streamed).
+    MessageStart(String),
+    TextDelta { text: String },
+    /// Full text block of a message that was not streamed.
+    Text { msg_id: String, text: String },
+    ThinkingDelta,
+    ToolUse { id: String, name: String, input: Value },
+    ToolResult { id: String, output: String, is_error: bool },
+    Done { result: String, is_error: bool, cost_usd: f64, duration_ms: u64, turns: u64 },
+    Stderr(String),
+    /// Conversation so far (OpenAI-compatible backends keep history in the app).
+    History(Vec<Value>),
+    Exited(Option<i32>),
+}
+
+pub struct AgentRun {
+    pub rx: Receiver<AgentEvent>,
+    pub child: Arc<Mutex<Option<Child>>>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl AgentRun {
+    /// Stop now: cancel the loop and kill the process with everything it started.
+    pub fn stop(&self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            kill_tree(c);
+        }
+    }
+
+    /// The answer is complete. Give the process a moment to exit on its own, then make sure it is gone,
+    /// so a lingering CLI (or a helper holding its output pipe) can never keep the app "working".
+    pub fn finish(&self) {
+        let child = self.child.clone();
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                let done = child.lock().unwrap().as_mut().is_none_or(|c| c.try_wait().ok().flatten().is_some());
+                if done {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if let Some(c) = child.lock().unwrap().as_mut() {
+                kill_tree(c);
+            }
+        });
+    }
+}
+
+/// Kill a process and all its children. `claude.cmd` runs as cmd.exe -> node.exe, and killing only
+/// cmd.exe leaves node running with our pipes open.
+pub fn kill_tree(c: &mut Child) {
+    #[cfg(windows)]
+    {
+        let mut k = Command::new("taskkill");
+        k.args(["/PID", &c.id().to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null());
+        no_window(&mut k);
+        let _ = k.status();
+    }
+    let _ = c.kill();
+}
+
+pub const SYSTEM_PROMPT: &str = "You are the AI engineer inside aipcb Studio, a desktop app. The user watches your \
+tool calls live, and the board view refreshes automatically whenever boards/ or build/ files change. Follow CLAUDE.md. \
+Use the project's pipeline (uv run tools/build.py, autoroute.py, check.py, render.py). After changing a circuit file, \
+run build (add --place if you changed PLACEMENT), then check. Always refer to parts by reference designator \
+(U1, C2, J1) so the app can link them, and to nets by name (+3V3, GND). Keep answers concise and concrete: short \
+paragraphs or bullets. When the user only asks to explain or review, do not modify files. Each user message starts \
+with an [aipcb context] block describing the board and the user's current selection in the app.";
+
+/// Locate a Claude Code executable that can run headless with the user's own login.
+pub fn find_claude() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("CLAUDE_BIN") {
+        let p = PathBuf::from(p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["claude.exe", "claude.cmd", "claude"] {
+                let c = dir.join(name);
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+    }
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    for c in [
+        format!("{home}\\.local\\bin\\claude.exe"),
+        format!("{home}\\AppData\\Roaming\\npm\\claude.cmd"),
+    ] {
+        let p = PathBuf::from(c);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+}
+
+pub fn start(
+    claude: &Path,
+    root: &Path,
+    prompt: &str,
+    resume: Option<&str>,
+    ctx: egui::Context,
+) -> std::io::Result<AgentRun> {
+    let mut cmd = if claude.extension().is_some_and(|e| e == "cmd") {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(claude);
+        c
+    } else {
+        Command::new(claude)
+    };
+    cmd.current_dir(root)
+        // The prompt goes in on stdin: multi-line text can't pass through a .cmd shim's argv,
+        // and stdin has no command-line length limit.
+        .arg("-p")
+        .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
+        .args(["--permission-mode", "acceptEdits"])
+        .args(["--allowedTools", "Bash(uv run *)", "Read", "Edit", "Write", "Glob", "Grep"])
+        .args(["--append-system-prompt", SYSTEM_PROMPT]);
+    if let Some(id) = resume {
+        cmd.args(["--resume", id]);
+    }
+    cmd.env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    no_window(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let prompt = prompt.to_string();
+        // write on a thread so a slow reader can never block the UI; dropping stdin sends EOF
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(prompt.as_bytes());
+        });
+    }
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let child = Arc::new(Mutex::new(Some(child)));
+    let (tx, rx) = channel();
+
+    {
+        let tx = tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if !line.trim().is_empty() {
+                    let _ = tx.send(AgentEvent::Stderr(line));
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+    {
+        let tx = tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    parse(&v, &tx);
+                    ctx.request_repaint();
+                }
+            }
+        });
+    }
+    {
+        // Watch the process itself, not the pipe: a child process can keep the pipe open after claude exits.
+        // Poll without holding the lock, so stop() is never blocked.
+        let child = child.clone();
+        std::thread::spawn(move || {
+            let code = loop {
+                let st = child.lock().unwrap().as_mut().map(|c| c.try_wait());
+                match st {
+                    Some(Ok(Some(s))) => break s.code(),
+                    Some(Ok(None)) => {}
+                    _ => break None,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            };
+            // let the reader drain the last lines
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = tx.send(AgentEvent::Exited(code));
+            ctx.request_repaint();
+        });
+    }
+    Ok(AgentRun { rx, child, cancel: Default::default() })
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+}
+
+fn parse(v: &Value, tx: &Sender<AgentEvent>) {
+    match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+        "system" if s(v, "subtype") == "init" => {
+            let _ = tx.send(AgentEvent::Session(s(v, "session_id")));
+        }
+        "stream_event" => {
+            let ev = &v["event"];
+            match ev.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "message_start" => {
+                    let _ = tx.send(AgentEvent::MessageStart(s(&ev["message"], "id")));
+                }
+                "content_block_delta" => {
+                    let d = &ev["delta"];
+                    match d.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "text_delta" => {
+                            let _ = tx.send(AgentEvent::TextDelta { text: s(d, "text") });
+                        }
+                        "thinking_delta" => {
+                            let _ = tx.send(AgentEvent::ThinkingDelta);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        "assistant" => {
+            let msg = &v["message"];
+            let msg_id = s(msg, "id");
+            if let Some(content) = msg.get("content").and_then(|c| c.as_array()) {
+                for c in content {
+                    match c.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "tool_use" => {
+                            let _ = tx.send(AgentEvent::ToolUse {
+                                id: s(c, "id"),
+                                name: s(c, "name"),
+                                input: c.get("input").cloned().unwrap_or(Value::Null),
+                            });
+                        }
+                        "text" => {
+                            let _ = tx.send(AgentEvent::Text { msg_id: msg_id.clone(), text: s(c, "text") });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "user" => {
+            if let Some(content) = v["message"].get("content").and_then(|c| c.as_array()) {
+                for c in content {
+                    if c.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                        let output = match c.get("content") {
+                            Some(Value::String(t)) => t.clone(),
+                            Some(Value::Array(parts)) => parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            _ => String::new(),
+                        };
+                        let _ = tx.send(AgentEvent::ToolResult {
+                            id: s(c, "tool_use_id"),
+                            output,
+                            is_error: c.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false),
+                        });
+                    }
+                }
+            }
+        }
+        "result" => {
+            let _ = tx.send(AgentEvent::Done {
+                result: s(v, "result"),
+                is_error: v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false),
+                cost_usd: v.get("total_cost_usd").and_then(|c| c.as_f64()).unwrap_or(0.0),
+                duration_ms: v.get("duration_ms").and_then(|c| c.as_u64()).unwrap_or(0),
+                turns: v.get("num_turns").and_then(|c| c.as_u64()).unwrap_or(0),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// One-line, human-readable summary of a tool call.
+pub fn describe_tool(name: &str, input: &Value) -> (String, String) {
+    let g = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let short_path = |p: String| {
+        let p = p.replace('\\', "/");
+        match p.find("aipcb/") {
+            Some(i) => p[i + 6..].to_string(),
+            None => p,
+        }
+    };
+    match name {
+        "Bash" | "PowerShell" => {
+            let cmd = g("command");
+            let title = if cmd.contains("tools/build.py") {
+                "Building board"
+            } else if cmd.contains("tools/autoroute.py") {
+                "Autorouting"
+            } else if cmd.contains("tools/check.py") {
+                "Running design-rule check"
+            } else if cmd.contains("tools/render.py") {
+                "Rendering"
+            } else if cmd.contains("tools/fab.py") {
+                "Exporting fab files"
+            } else {
+                "Running command"
+            };
+            (title.into(), cmd)
+        }
+        "Edit" | "MultiEdit" => ("Editing".into(), short_path(g("file_path"))),
+        "Write" => ("Writing".into(), short_path(g("file_path"))),
+        "Read" => ("Reading".into(), short_path(g("file_path"))),
+        "Glob" => ("Finding files".into(), g("pattern")),
+        "Grep" => ("Searching".into(), g("pattern")),
+        "WebSearch" => ("Searching the web".into(), g("query")),
+        "WebFetch" => ("Fetching page".into(), g("url")),
+        "TodoWrite" => ("Updating plan".into(), String::new()),
+        "BoardInfo" => ("Reading board data".into(), g("board")),
+        other => (other.to_string(), String::new()),
+    }
+}

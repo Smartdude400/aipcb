@@ -1,0 +1,647 @@
+//! Agent loop for any OpenAI-compatible chat endpoint: streams the reply (SSE), runs the model's
+//! function calls against the project (read/edit files, run the pipeline) and reports everything as
+//! the same AgentEvents the Claude Code backend produces, so the UI shows identical live tool cards.
+
+use crate::agent::{AgentEvent, AgentRun};
+use crate::providers::{self, Endpoint};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_TURNS: usize = 40;
+
+pub fn system_prompt(root: &Path, board: &str, tools: bool) -> String {
+    let rules = std::fs::read_to_string(root.join("CLAUDE.md")).unwrap_or_default();
+    // the Studio-internal section is irrelevant to the model and costs context
+    let rules = match rules.find("## aipcb Studio") {
+        Some(i) => {
+            let rest = &rules[i..];
+            let end = rest[3..].find("\n## ").map(|j| i + 3 + j).unwrap_or(rules.len());
+            format!("{}{}", &rules[..i], &rules[end..])
+        }
+        None => rules,
+    };
+    let how = if tools {
+        "You act through the provided tools. To change the design: read circuits/<board>.py, edit it with edit_file \
+         (exact text replacement), then run_pipeline build (args \"--place\" if you changed PLACEMENT), then run_pipeline \
+         check. Use autoroute when routing is needed. Never invent tool results; call the tool. When the user only asks \
+         to explain or review, do not modify files."
+    } else {
+        "This endpoint has no tool calling, so you cannot read or change files. Answer from the [aipcb context] and \
+         the board data included with the message. If a change is needed, show the exact edit to circuits/<board>.py."
+    };
+    format!(
+        "{}\n\n{how}\n\nCurrent board: {board}.\n\n# Project rules (CLAUDE.md)\n{rules}",
+        crate::agent::SYSTEM_PROMPT
+    )
+}
+
+fn tool_specs() -> Value {
+    let f = |name: &str, desc: &str, props: Value, req: &[&str]| {
+        json!({"type": "function", "function": {"name": name, "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": req}}})
+    };
+    json!([
+        f("read_file", "Read a text file in the project. Paths are relative to the project root, e.g. circuits/example_ldo.py.",
+          json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "first line, 1-based"}, "limit": {"type": "integer"}}), &["path"]),
+        f("edit_file", "Replace one exact, unique occurrence of old_text with new_text in a file under circuits/, libs/ or boards/.",
+          json!({"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}), &["path", "old_text", "new_text"]),
+        f("write_file", "Create or overwrite a file under circuits/, libs/ or boards/.",
+          json!({"path": {"type": "string"}, "content": {"type": "string"}}), &["path", "content"]),
+        f("list_files", "List project files. Optional directory and a filename filter like *.py.",
+          json!({"dir": {"type": "string"}, "pattern": {"type": "string"}}), &[]),
+        f("search", "Case-insensitive text search in project files. Returns path:line: text.",
+          json!({"query": {"type": "string"}, "dir": {"type": "string"}}), &["query"]),
+        f("run_pipeline", "Run a pipeline step on the current board: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC), autoroute (args e.g. --pour GND, --clean), render, fab.",
+          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab"]}, "args": {"type": "string"}}), &["step"]),
+        f("board_info", "Parts (value, footprint, LCSC, pin to net), nets, ERC and DRC results of the current board.",
+          json!({}), &[]),
+    ])
+}
+
+pub struct Request {
+    pub ep: Endpoint,
+    pub root: PathBuf,
+    pub board: String,
+    pub history: Vec<Value>,
+    pub prompt: String,
+    pub tools: bool,
+}
+
+pub fn start(req: Request, ctx: egui::Context) -> AgentRun {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let child = Arc::new(Mutex::new(None));
+    {
+        let cancel = cancel.clone();
+        let child = child.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let out = Out { tx: tx.clone(), ctx: ctx.clone() };
+            out.send(AgentEvent::Session(format!("{}:{}", req.ep.id, req.ep.model)));
+            let (result, is_error, turns, history) = run(&req, &out, &cancel, &child);
+            out.send(AgentEvent::History(history));
+            out.send(AgentEvent::Done {
+                result,
+                is_error,
+                cost_usd: 0.0,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                turns: turns as u64,
+            });
+            out.send(AgentEvent::Exited(Some(if is_error { 1 } else { 0 })));
+        });
+    }
+    AgentRun { rx, child, cancel }
+}
+
+struct Out {
+    tx: Sender<AgentEvent>,
+    ctx: egui::Context,
+}
+impl Out {
+    fn send(&self, e: AgentEvent) {
+        let _ = self.tx.send(e);
+        self.ctx.request_repaint();
+    }
+}
+
+fn run(
+    req: &Request,
+    out: &Out,
+    cancel: &AtomicBool,
+    child: &Arc<Mutex<Option<std::process::Child>>>,
+) -> (String, bool, usize, Vec<Value>) {
+    let mut messages = vec![json!({"role": "system", "content": system_prompt(&req.root, &req.board, req.tools)})];
+    messages.extend(req.history.iter().cloned());
+    let mut prompt = req.prompt.clone();
+    if !req.tools {
+        prompt = format!("{prompt}\n\n[board data]\n{}", board_info(&req.root, &req.board));
+    }
+    messages.push(json!({"role": "user", "content": prompt}));
+    let key = req.ep.key();
+    let http = providers::stream_agent();
+    let mut last_text = String::new();
+
+    for turn in 0..MAX_TURNS {
+        if cancel.load(Ordering::SeqCst) {
+            return ("Stopped".into(), true, turn, strip_system(messages));
+        }
+        let msg_id = format!("oai-{turn}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+        out.send(AgentEvent::MessageStart(msg_id.clone()));
+        let mut body = json!({"model": req.ep.model, "messages": messages, "stream": true});
+        if req.tools {
+            body["tools"] = tool_specs();
+        }
+        let mut r = http.post(&providers::url(&req.ep.base_url, "chat/completions")).header("Content-Type", "application/json").header("Accept", "text/event-stream");
+        if !key.is_empty() {
+            r = r.header("Authorization", &format!("Bearer {key}"));
+        }
+        let resp = match r.send(serde_json::to_vec(&body).unwrap()) {
+            Ok(r) => r,
+            Err(e) => return (format!("Request failed: {e}"), true, turn, strip_system(messages)),
+        };
+        let status = resp.status().as_u16();
+        let mut reader = resp.into_body().into_reader();
+        if status >= 400 {
+            let mut s = String::new();
+            let _ = reader.read_to_string(&mut s);
+            let v: Value = serde_json::from_str(&s).unwrap_or(Value::String(s.clone()));
+            let m = v.get("error").map(|e| e.get("message").and_then(|m| m.as_str()).map(String::from).unwrap_or(e.to_string())).unwrap_or(s);
+            let msg = format!("{} returned HTTP {status}: {}", req.ep.name, providers::short(&m, 400));
+            out.send(AgentEvent::Text { msg_id, text: format!("⚠ {msg}") });
+            return (msg, true, turn, strip_system(messages));
+        }
+
+        let mut stream = Stream::default();
+        let mut buf = BufReader::new(reader);
+        let mut line = String::new();
+        let mut raw = String::new(); // for servers that ignore stream=true
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            line.clear();
+            match buf.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    out.send(AgentEvent::Stderr(format!("stream error: {e}")));
+                    break;
+                }
+            }
+            let l = line.trim();
+            if let Some(data) = l.strip_prefix("data:") {
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if let Some(err) = v.get("error") {
+                        out.send(AgentEvent::Stderr(err.to_string()));
+                    }
+                    if stream.chunk(&v, out) {
+                        break; // finish_reason: the message is complete, even if the server keeps the stream open
+                    }
+                }
+            } else if !l.is_empty() && !l.starts_with(':') && !l.starts_with("event:") {
+                raw.push_str(l);
+            }
+        }
+        if !raw.is_empty() && stream.text.is_empty() && stream.calls.is_empty() {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                stream.whole(&v, out);
+            }
+        }
+        stream.flush(out);
+        let visible = strip_think(&stream.text);
+        if !visible.trim().is_empty() {
+            last_text = visible.clone();
+        }
+        let calls: Vec<Call> = stream.calls.into_iter().filter(|c| !c.name.is_empty()).collect();
+        let mut assistant = json!({"role": "assistant", "content": if visible.is_empty() { Value::Null } else { Value::String(visible) }});
+        if !calls.is_empty() {
+            assistant["tool_calls"] = Value::Array(
+                calls
+                    .iter()
+                    .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": if c.args.trim().is_empty() { "{}".to_string() } else { c.args.clone() }}}))
+                    .collect(),
+            );
+        }
+        messages.push(assistant);
+        if calls.is_empty() || cancel.load(Ordering::SeqCst) {
+            return (last_text, cancel.load(Ordering::SeqCst), turn + 1, strip_system(messages));
+        }
+        for c in calls {
+            let args: Value = serde_json::from_str(&c.args).unwrap_or(json!({}));
+            let (ui_name, ui_input) = ui_view(&c.name, &args, &req.board);
+            out.send(AgentEvent::ToolUse { id: c.id.clone(), name: ui_name, input: ui_input });
+            let (output, is_error) = execute(&c.name, &args, &req.root, &req.board, cancel, child);
+            out.send(AgentEvent::ToolResult { id: c.id.clone(), output: output.clone(), is_error });
+            messages.push(json!({"role": "tool", "tool_call_id": c.id, "content": clip(&output, 12000)}));
+        }
+    }
+    (format!("{last_text}\n\n(stopped after {MAX_TURNS} steps)"), false, MAX_TURNS, strip_system(messages))
+}
+
+fn strip_system(mut m: Vec<Value>) -> Vec<Value> {
+    if m.first().is_some_and(|f| f["role"] == "system") {
+        m.remove(0);
+    }
+    m
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// Accumulates one streamed assistant message.
+#[derive(Default)]
+struct Stream {
+    text: String,
+    emitted: usize, // bytes of visible text already sent
+    calls: Vec<Call>,
+}
+
+impl Stream {
+    /// Returns true when this chunk ends the message.
+    fn chunk(&mut self, v: &Value, out: &Out) -> bool {
+        let Some(ch) = v["choices"].get(0) else { return false };
+        let done = ch.get("finish_reason").is_some_and(|f| !f.is_null());
+        let d = &ch["delta"];
+        if d.get("reasoning_content").or(d.get("reasoning")).and_then(|r| r.as_str()).is_some_and(|r| !r.is_empty()) {
+            out.send(AgentEvent::ThinkingDelta);
+        }
+        if let Some(t) = d.get("content").and_then(|c| c.as_str()) {
+            self.text.push_str(t);
+            self.emit(out);
+        }
+        if let Some(tcs) = d.get("tool_calls").and_then(|t| t.as_array()) {
+            for tc in tcs {
+                let idx = tc.get("index").and_then(|i| i.as_u64()).map(|i| i as usize).unwrap_or(self.calls.len().saturating_sub(1));
+                while self.calls.len() <= idx {
+                    self.calls.push(Call::default());
+                }
+                let c = &mut self.calls[idx];
+                if let Some(id) = tc.get("id").and_then(|i| i.as_str()).filter(|i| !i.is_empty()) {
+                    c.id = id.into();
+                }
+                if let Some(n) = tc["function"].get("name").and_then(|n| n.as_str()) {
+                    c.name.push_str(n);
+                }
+                match tc["function"].get("arguments") {
+                    Some(Value::String(a)) => c.args.push_str(a),
+                    Some(o @ Value::Object(_)) => c.args = o.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        done
+    }
+
+    /// Non-streamed reply.
+    fn whole(&mut self, v: &Value, out: &Out) {
+        let m = &v["choices"][0]["message"];
+        if let Some(t) = m.get("content").and_then(|c| c.as_str()) {
+            self.text.push_str(t);
+            self.emit(out);
+        }
+        if let Some(tcs) = m.get("tool_calls").and_then(|t| t.as_array()) {
+            for tc in tcs {
+                self.calls.push(Call {
+                    id: tc["id"].as_str().unwrap_or_default().into(),
+                    name: tc["function"]["name"].as_str().unwrap_or_default().into(),
+                    args: match &tc["function"]["arguments"] {
+                        Value::String(s) => s.clone(),
+                        o => o.to_string(),
+                    },
+                });
+            }
+        }
+    }
+
+    fn emit(&mut self, out: &Out) {
+        let vis = strip_think(&self.text);
+        let thinking = self.text.contains("<think>") && !self.text.contains("</think>");
+        if thinking {
+            out.send(AgentEvent::ThinkingDelta);
+        }
+        // hold back a possible partial "<think>" tag at the end
+        let mut end = vis.len();
+        for k in 1..7 {
+            if vis.len() >= k && "<think>".starts_with(&vis[vis.len() - k..]) && vis.is_char_boundary(vis.len() - k) {
+                end = vis.len() - k;
+            }
+        }
+        if end > self.emitted && vis.is_char_boundary(self.emitted) {
+            out.send(AgentEvent::TextDelta { text: vis[self.emitted..end].to_string() });
+            self.emitted = end;
+        }
+    }
+
+    fn flush(&mut self, out: &Out) {
+        let vis = strip_think(&self.text);
+        if vis.len() > self.emitted && vis.is_char_boundary(self.emitted) {
+            out.send(AgentEvent::TextDelta { text: vis[self.emitted..].to_string() });
+            self.emitted = vis.len();
+        }
+        for (i, c) in self.calls.iter_mut().enumerate() {
+            if c.id.is_empty() {
+                c.id = format!("call_{i}_{}", Instant::now().elapsed().as_nanos());
+            }
+        }
+    }
+}
+
+/// Remove <think>…</think> blocks (reasoning models put them in the content).
+fn strip_think(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    loop {
+        match rest.find("<think>") {
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                match rest[i..].find("</think>") {
+                    Some(j) => rest = &rest[i + j + 8..],
+                    None => break,
+                }
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out.trim_start().to_string()
+}
+
+/// Map a tool call to the names the UI already knows, so it gets the same card titles and icons.
+fn ui_view(name: &str, a: &Value, board: &str) -> (String, Value) {
+    let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    match name {
+        "read_file" => ("Read".into(), json!({"file_path": s("path")})),
+        "edit_file" => ("Edit".into(), json!({"file_path": s("path"), "old_text": s("old_text"), "new_text": s("new_text")})),
+        "write_file" => ("Write".into(), json!({"file_path": s("path"), "content": clip(&s("content"), 2000)})),
+        "list_files" => ("Glob".into(), json!({"pattern": format!("{}/{}", s("dir"), s("pattern"))})),
+        "search" => ("Grep".into(), json!({"pattern": s("query")})),
+        "run_pipeline" => ("Bash".into(), json!({"command": format!("uv run tools/{}.py {board} {}", s("step"), s("args")).trim().to_string()})),
+        "board_info" => ("BoardInfo".into(), json!({"board": board})),
+        other => (other.to_string(), a.clone()),
+    }
+}
+
+// ------------------------------------------------------------------------------------------ tools
+
+const SKIP_DIRS: &[&str] = &[".venv", ".git", "target", "__pycache__", "render", "fab", "node_modules", "3d"];
+
+fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
+    let p = p.trim().replace('\\', "/");
+    let rel = Path::new(&p);
+    if rel.is_absolute() {
+        let abs = PathBuf::from(&p);
+        return abs.strip_prefix(root).map(|r| root.join(r)).map_err(|_| "Path is outside the project".to_string());
+    }
+    if rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Paths may not contain ..".into());
+    }
+    Ok(root.join(rel))
+}
+
+fn writable(root: &Path, path: &Path) -> Result<(), String> {
+    let rel = path.strip_prefix(root).map_err(|_| "outside the project")?;
+    let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
+    if ["circuits", "libs", "boards"].contains(&first.as_str()) {
+        Ok(())
+    } else {
+        Err("Only files under circuits/, libs/ and boards/ can be changed".into())
+    }
+}
+
+fn execute(name: &str, a: &Value, root: &Path, board: &str, cancel: &AtomicBool, child: &Arc<Mutex<Option<std::process::Child>>>) -> (String, bool) {
+    let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let r: Result<String, String> = (|| match name {
+        "read_file" => {
+            let p = resolve(root, &s("path"))?;
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", s("path")))?;
+            let off = a.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
+            let lim = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(800) as usize;
+            let lines: Vec<String> = text.lines().enumerate().skip(off - 1).take(lim).map(|(i, l)| format!("{:>4}| {l}", i + 1)).collect();
+            Ok(clip(&lines.join("\n"), 60000))
+        }
+        "edit_file" => {
+            let p = resolve(root, &s("path"))?;
+            writable(root, &p)?;
+            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", s("path")))?;
+            let old = s("old_text");
+            if old.is_empty() {
+                return Err("old_text is empty".into());
+            }
+            // models often send \r\n-free text for a \r\n file: try both
+            let (text_n, crlf) = if text.contains("\r\n") { (text.replace("\r\n", "\n"), true) } else { (text.clone(), false) };
+            let old_n = old.replace("\r\n", "\n");
+            match text_n.matches(&old_n).count() {
+                0 => Err("old_text was not found. Read the file again and copy the text exactly.".into()),
+                1 => {
+                    let mut new = text_n.replacen(&old_n, &s("new_text").replace("\r\n", "\n"), 1);
+                    if crlf {
+                        new = new.replace('\n', "\r\n");
+                    }
+                    std::fs::write(&p, new).map_err(|e| e.to_string())?;
+                    Ok(format!("Edited {}", s("path")))
+                }
+                n => Err(format!("old_text occurs {n} times. Include more surrounding text so it is unique.")),
+            }
+        }
+        "write_file" => {
+            let p = resolve(root, &s("path"))?;
+            writable(root, &p)?;
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            let content = s("content");
+            std::fs::write(&p, &content).map_err(|e| e.to_string())?;
+            Ok(format!("Wrote {} ({} bytes)", s("path"), content.len()))
+        }
+        "list_files" => {
+            let dir = resolve(root, &s("dir"))?;
+            let pat = s("pattern").trim_start_matches('*').to_lowercase();
+            let mut out = Vec::new();
+            walk(&dir, &mut |p| {
+                let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                if pat.is_empty() || rel.to_lowercase().ends_with(&pat) || rel.to_lowercase().contains(&pat) {
+                    out.push(rel);
+                }
+                out.len() < 400
+            });
+            Ok(if out.is_empty() { "No files.".into() } else { out.join("\n") })
+        }
+        "search" => {
+            let q = s("query").to_lowercase();
+            if q.is_empty() {
+                return Err("query is empty".into());
+            }
+            let dir = resolve(root, &s("dir"))?;
+            let mut hits = Vec::new();
+            walk(&dir, &mut |p| {
+                let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if ["py", "md", "txt", "json", "kicad_sym", "kicad_mod", "toml", "csv"].contains(&ext.as_str()) {
+                    if let Ok(t) = std::fs::read_to_string(p) {
+                        for (i, l) in t.lines().enumerate() {
+                            if l.to_lowercase().contains(&q) {
+                                let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                                hits.push(format!("{rel}:{}: {}", i + 1, providers::short(l, 200)));
+                            }
+                        }
+                    }
+                }
+                hits.len() < 150
+            });
+            Ok(if hits.is_empty() { "No matches.".into() } else { hits.join("\n") })
+        }
+        "run_pipeline" => {
+            let step = s("step");
+            if !["build", "check", "autoroute", "render", "fab"].contains(&step.as_str()) {
+                return Err(format!("Unknown step {step}"));
+            }
+            let args: Vec<String> = s("args").split_whitespace().map(String::from).collect();
+            if let Some(bad) = args.iter().find(|t| !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_+.,=".contains(c))) {
+                return Err(format!("Argument not allowed: {bad}"));
+            }
+            run_uv(root, &step, board, &args, cancel, child)
+        }
+        "board_info" => Ok(board_info(root, board)),
+        other => Err(format!("Unknown tool {other}")),
+    })();
+    match r {
+        Ok(o) => (o, false),
+        Err(e) => (e, true),
+    }
+}
+
+fn walk(dir: &Path, f: &mut dyn FnMut(&Path) -> bool) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return true };
+    let mut entries: Vec<_> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            if SKIP_DIRS.contains(&name.as_str()) || name.starts_with('.') {
+                continue;
+            }
+            if !walk(&p, f) {
+                return false;
+            }
+        } else if !f(&p) {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_uv(root: &Path, step: &str, board: &str, args: &[String], cancel: &AtomicBool, slot: &Arc<Mutex<Option<std::process::Child>>>) -> Result<String, String> {
+    let mut cmd = Command::new("uv");
+    cmd.current_dir(root)
+        .arg("run")
+        .arg(format!("tools/{step}.py"))
+        .arg(board)
+        .args(args)
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut c = cmd.spawn().map_err(|e| format!("Could not start uv: {e}"))?;
+    let mut so = c.stdout.take().unwrap();
+    let mut se = c.stderr.take().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = so.read_to_string(&mut s);
+        s
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = se.read_to_string(&mut s);
+        s
+    });
+    *slot.lock().unwrap() = Some(c);
+    let code = loop {
+        if cancel.load(Ordering::SeqCst) {
+            if let Some(c) = slot.lock().unwrap().as_mut() {
+                crate::agent::kill_tree(c);
+            }
+        }
+        let st = slot.lock().unwrap().as_mut().and_then(|c| c.try_wait().ok().flatten());
+        if let Some(st) = st {
+            break st.code().unwrap_or(-1);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    };
+    *slot.lock().unwrap() = None;
+    let mut text = t1.join().unwrap_or_default();
+    let err = t2.join().unwrap_or_default();
+    // SKiDL is chatty on stderr; keep only lines that matter
+    let err: Vec<&str> = err.lines().filter(|l| { let l = l.to_lowercase(); l.contains("error") || l.contains("warning") || l.contains("traceback") || l.starts_with("  file") }).collect();
+    if !err.is_empty() {
+        text.push_str("\n[stderr]\n");
+        text.push_str(&err.join("\n"));
+    }
+    let tail = tail(&text, 8000);
+    if code == 0 { Ok(tail) } else { Err(format!("exit code {code}\n{tail}")) }
+}
+
+fn tail(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string();
+    }
+    let mut i = s.len() - n;
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    format!("…{}", &s[i..])
+}
+
+fn clip(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_string();
+    }
+    let mut i = n;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    format!("{}… ({} more bytes)", &s[..i], s.len() - i)
+}
+
+/// Compact board summary from build/<board>/netlist.json and drc.json.
+pub fn board_info(root: &Path, board: &str) -> String {
+    let b = root.join("build").join(board);
+    let mut s = String::new();
+    if let Ok(t) = std::fs::read_to_string(b.join("netlist.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+            s += &format!("ERC: {} errors, {} warnings\n", v["erc"]["errors"], v["erc"]["warnings"]);
+            if let Some(bd) = v.get("board").filter(|b| !b.is_null()) {
+                s += &format!("board outline: {bd}\n");
+            }
+            s += "parts:\n";
+            for p in v["parts"].as_array().into_iter().flatten() {
+                let pins: Vec<String> = p["pins"].as_object().map(|m| m.iter().map(|(k, n)| format!("{k}:{}", n.as_str().unwrap_or("nc"))).collect()).unwrap_or_default();
+                s += &format!(
+                    "- {} {} [{}] lcsc={} pins {}\n",
+                    p["ref"].as_str().unwrap_or("?"),
+                    p["value"].as_str().unwrap_or(""),
+                    p["footprint"].as_str().unwrap_or(""),
+                    p["lcsc"].as_str().unwrap_or("-"),
+                    pins.join(" ")
+                );
+            }
+            if let Some(pl) = v.get("placement").filter(|p| !p.is_null()) {
+                s += &format!("PLACEMENT: {pl}\n");
+            }
+        }
+    } else {
+        s += "No netlist yet: run_pipeline build first.\n";
+    }
+    if let Ok(t) = std::fs::read_to_string(b.join("drc.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&t) {
+            let viol = v["violations"].as_array().cloned().unwrap_or_default();
+            let unc = v["unconnected_items"].as_array().cloned().unwrap_or_default();
+            s += &format!("DRC: {} violations, {} unrouted\n", viol.len(), unc.len());
+            for x in viol.iter().chain(unc.iter()).take(30) {
+                let items: Vec<String> = x["items"].as_array().into_iter().flatten().filter_map(|i| i["description"].as_str().map(String::from)).collect();
+                s += &format!("- [{}] {}: {} | {}\n", x["severity"].as_str().unwrap_or(""), x["type"].as_str().unwrap_or(""), x["description"].as_str().unwrap_or(""), items.join("; "));
+            }
+        }
+    }
+    s
+}
