@@ -65,8 +65,15 @@ impl Studio {
 
     /// Logo, "aipcb / board ▾" and a status line under it.
     fn brand(&mut self, ui: &mut egui::Ui, time: f64) {
-        let (r, _) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+        let (r, logo_resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+        let logo_resp = logo_resp.on_hover_text("Home: projects, templates and settings");
+        if logo_resp.clicked() {
+            self.go_home(home::Page::Home);
+        }
         let p = ui.painter();
+        if logo_resp.hovered() {
+            p.rect_stroke(r.expand(2.5), CornerRadius::same(9), Stroke::new(1.5, with_alpha(theme::ACCENT, 160)), egui::StrokeKind::Middle);
+        }
         p.rect_filled(r, CornerRadius::same(7), theme::ACCENT);
         let chip = Rect::from_center_size(r.center(), egui::vec2(11.0, 11.0));
         p.rect_stroke(chip, CornerRadius::same(2), Stroke::new(1.8, theme::BG), egui::StrokeKind::Middle);
@@ -84,10 +91,15 @@ impl Studio {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(RichText::new("aipcb").color(theme::TEXT_DIM));
+                let home_btn = egui::Button::new(RichText::new("aipcb").color(theme::TEXT_DIM)).frame(false);
+                if ui.add(home_btn).on_hover_text("Home: projects, templates and settings").clicked() {
+                    self.go_home(home::Page::Home);
+                }
                 ui.label(RichText::new("/").color(theme::TEXT_FAINT));
                 let mut chosen = None;
                 let mut rescan = false;
+                let mut go: Option<home::Page> = None;
+                let mut new_project = false;
                 let b = egui::Button::new(RichText::new(format!("{}  ▾", self.board)).strong()).frame(false);
                 egui::containers::menu::MenuButton::from_button(b).ui(ui, |ui| {
                     ui.set_min_width(200.0);
@@ -98,12 +110,27 @@ impl Studio {
                         }
                     }
                     ui.separator();
+                    if ui.button("＋ New project…").clicked() {
+                        new_project = true;
+                    }
+                    if ui.button("▦ All projects").clicked() {
+                        go = Some(home::Page::Projects);
+                    }
+                    if ui.button("⌂ Home").clicked() {
+                        go = Some(home::Page::Home);
+                    }
                     if ui.button("⟳ Rescan circuits/").clicked() {
                         rescan = true;
                     }
                 });
                 if let Some(b) = chosen {
                     self.switch_board(b);
+                }
+                if let Some(p) = go {
+                    self.go_home(p);
+                }
+                if new_project {
+                    self.new_project = Some(home::NewProject::new(home::Start::Blank));
                 }
                 if rescan {
                     self.boards = model::list_boards(&self.root);
@@ -327,13 +354,16 @@ impl Studio {
             .wrap(),
         );
         ui.add_space(14.0);
+        // None: open the New project dialog instead of sending a prompt
         let prompts = [
-            ("Explain this board", "What each block does", P_EXPLAIN_BOARD),
-            ("Find issues", "Electrical, layout and manufacturing review", P_REVIEW_BOARD),
-            ("Improve placement", "Move parts, re-route and check", P_PLACEMENT),
-            ("Ready to order?", "DRC, part numbers, JLCPCB assembly", P_ORDER),
+            ("Explain this board", "What each block does", Some(P_EXPLAIN_BOARD)),
+            ("Find issues", "Electrical, layout and manufacturing review", Some(P_REVIEW_BOARD)),
+            ("Improve placement", "Move parts, re-route and check", Some(P_PLACEMENT)),
+            ("Ready to order?", "DRC, part numbers, JLCPCB assembly", Some(P_ORDER)),
+            ("Start a new board", "Describe it; the Copilot designs it", None),
         ];
         let mut send = None;
+        let mut new_board = false;
         for (title, sub, prompt) in prompts {
             let r = egui::Frame::new()
                 .fill(theme::PANEL_2)
@@ -360,12 +390,18 @@ impl Studio {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if r.clicked() {
-                send = Some(prompt.to_string());
+                match prompt {
+                    Some(p) => send = Some(p.to_string()),
+                    None => new_board = true,
+                }
             }
             ui.add_space(6.0);
         }
         if let Some(p) = send {
             self.send(p);
+        }
+        if new_board {
+            self.new_project = Some(home::NewProject::new(home::Start::Ai));
         }
     }
 

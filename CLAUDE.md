@@ -15,7 +15,8 @@ scripted with `kicad-cli`.
 - `setup.ps1` (run via `setup.cmd`): finds or installs uv, KiCad 10, Freerouting CLI, Claude Code and Rust, then
   writes `aipcb.local.json` (tool paths for this machine, not committed). `tools/common.py` and Studio's `main.rs`
   load it at startup. Keys are environment variable names, and a variable that is already set wins. `UV` is put on
-  PATH. Test it with `-DryRun`. Keep it ASCII and Windows PowerShell 5.1 compatible.
+  PATH. It also adds an "aipcb Studio" Start menu shortcut (`-NoShortcut`, `-DesktopShortcut`,
+  `-RemoveShortcuts`). Test it with `-DryRun`. Keep it ASCII and Windows PowerShell 5.1 compatible.
 - `CHANGELOG.md`: release notes. `release.ps1` publishes the `## <version>` section (version from `studio/Cargo.toml`).
 
 ## Commands (run from the repo root)
@@ -51,17 +52,26 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   function-calling loop with read/edit/write/list/search/run_pipeline/board_info, writes limited to circuits/,
   libs/ and boards/). `providers.rs` holds the presets, port discovery and auto-configuration. The config lives in
   `%APPDATA%\aipcb-studio\config.json` (`AIPCB_CONFIG` overrides it).
+- App icon: `studio/assets/icon.ico` (embedded by `build.rs` with winresource; the build still works without the
+  Windows SDK, just without the icon) and `icon.png` (window icon).
 - Live 3D (`viewer3d.rs`): wgpu renders into an offscreen Rgba8Unorm texture (4x MSAA) registered with egui. It loads
   `build/<board>/3d/board.glb` (`kicad-cli pcb export glb --subst-models ...`, re-exported when the board is newer).
   GLB nodes are named by reference, so picking ray-casts each part's bounding box. glam 0.34 has no
   `Mat4::look_at_rh` / `perspective_rh`; viewer3d.rs has its own.
 - UI code: `app.rs` holds state and logic, `ui.rs` the layout (top bar, Copilot, right panel, canvas overlays, Code
-  tab), `dialogs.rs` the connections window, command palette, toasts and right-click menu, `theme.rs` the colours.
+  tab), `dialogs.rs` the connections window, command palette, toasts and right-click menu, `home.rs` the Home screen
+  (projects, templates, settings, New project dialog), `theme.rs` the colours. `self.home` is `Some(page)` while
+  Home shows instead of the editor. A project is one board (`model::create_project`, `duplicate_project`,
+  `scan_projects`). Recent projects and `home_on_start` live in the Studio config.
+- New boards from the AI: while an agent runs, `watch_new_boards` looks for new `circuits/*.py` and switches to one
+  once its view.json exists, keeping the session. The OpenAI agent's `run_pipeline` takes an optional `board`.
   Layout rule: every action has a button that is always visible (disabled while busy, never hidden). Check new UI at
   `AIPCB_SIZE=1280x760` (the minimum window size) as well as the default size.
 - The agent counts as finished when the answer arrives (`Done`, or `finish_reason` on the OpenAI stream), not when
   the process or stream closes. Stop kills the whole process tree (`taskkill /T`): `claude.cmd` runs node under cmd.
-- Test hooks (env vars): `AIPCB_CONFIG=<json>`, `AIPCB_ENDPOINT=ollama` (select and auto-configure at startup;
+- Test hooks (env vars): `AIPCB_HOME=home|projects|templates|settings|new|off` (start page; without it Studio starts on
+  Home unless an editor hook below is set), `AIPCB_CREATE=blank:<name>|copy:<from>:<name>|ai:<name>:<description>`,
+  `AIPCB_CONFIG=<json>`, `AIPCB_STREAM_LOG=<file>` (log every line an OpenAI-compatible server streams), `AIPCB_ENDPOINT=ollama` (select and auto-configure at startup;
   `AIPCB_ASK` then waits for it), `AIPCB_CONNECT=1`, `AIPCB_PALETTE=<query>`, `AIPCB_EXPLODE=1`, and: `AIPCB_SCREENSHOT=<png>` saves the window and quits; `AIPCB_SELECT=U1,C2`, `AIPCB_NET`,
   `AIPCB_TAB=schematic|code|3d`, `AIPCB_RIGHT=objects|nets|checks`, `AIPCB_RUN=check`, `AIPCB_ASK=...`,
   `AIPCB_DEMO_CHAT=1`, `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts). Use these

@@ -218,6 +218,10 @@ enum Act {
     Ask(String),
     Kicad,
     Scan,
+    Home(super::home::Page),
+    NewProject,
+    OpenProject(String),
+    Folder,
 }
 
 pub(super) fn hover_card(ctx: &egui::Context, pos: egui::Pos2, text: &str) {
@@ -625,6 +629,12 @@ impl Studio {
             return;
         }
         let mut cmds: Vec<(String, &'static str, Act)> = vec![
+            ("Home".into(), "⌂", Act::Home(super::home::Page::Home)),
+            ("New project…".into(), "＋", Act::NewProject),
+            ("All projects".into(), "▦", Act::Home(super::home::Page::Projects)),
+            ("Templates and ideas".into(), "◫", Act::Home(super::home::Page::Templates)),
+            ("Settings".into(), "⚙", Act::Home(super::home::Page::Settings)),
+            ("Show project folder".into(), "📁", Act::Folder),
             ("Build board".into(), "⚙", Act::Run("Build", "build.py", vec![])),
             ("Build and apply PLACEMENT".into(), "⚙", Act::Run("Build", "build.py", vec!["--place"])),
             ("Autoroute (GND pour)".into(), "〰", Act::Run("Autoroute", "autoroute.py", vec!["--pour", "GND"])),
@@ -649,6 +659,9 @@ impl Studio {
         for e in &self.cfg.endpoints {
             let m = if e.model.is_empty() { String::new() } else { format!(" · {}", e.model) };
             cmds.push((format!("AI: use {}{m}", e.name), "✨", Act::Backend(e.id.clone())));
+        }
+        for b in self.boards.iter().filter(|b| **b != self.board || self.home.is_some()) {
+            cmds.push((format!("Open project {b}"), "▦", Act::OpenProject(b.clone())));
         }
         if let Some(v) = &self.view {
             for f in &v.footprints {
@@ -746,6 +759,10 @@ impl Studio {
         if let Some(i) = run {
             self.palette_open = false;
             let act = shown.into_iter().nth(i).map(|(_, _, a)| a);
+            // editor commands leave the Home screen
+            if matches!(act, Some(Act::Run(..) | Act::Tab(_) | Act::Fit | Act::View3d(_) | Act::Select(_) | Act::Net(_) | Act::Ask(_) | Act::NewChat)) {
+                self.home = None;
+            }
             match act {
                 Some(Act::Run(t, s, a)) => self.run_tool(t, s, &a),
                 Some(Act::Tab(t)) => self.tab = t,
@@ -783,6 +800,12 @@ impl Studio {
                 Some(Act::Ask(q)) => self.send(q),
                 Some(Act::Kicad) => {
                     let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(&self.files.pro).spawn();
+                }
+                Some(Act::Home(p)) => self.go_home(p),
+                Some(Act::NewProject) => self.new_project = Some(super::home::NewProject::new(super::home::Start::Blank)),
+                Some(Act::OpenProject(name)) => self.open_project(&name),
+                Some(Act::Folder) => {
+                    let _ = std::process::Command::new("explorer").arg(&self.root).spawn();
                 }
                 None => {}
             }

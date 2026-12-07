@@ -73,11 +73,15 @@ fn main() -> eframe::Result<()> {
             Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
         })
         .unwrap_or([1600.0, 960.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("aipcb Studio")
+        .with_inner_size(size)
+        .with_min_inner_size([1280.0, 760.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("aipcb Studio")
-            .with_inner_size(size)
-            .with_min_inner_size([1280.0, 760.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

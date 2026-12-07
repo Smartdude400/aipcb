@@ -31,6 +31,12 @@
     Don't ask anything: install whatever is missing. Studio is built if Rust is found, otherwise downloaded.
 .PARAMETER DryRun
     Only show what was found and what would be done. Nothing is downloaded, installed, built or written.
+.PARAMETER NoShortcut
+    Don't add aipcb Studio to the Start menu. (By default it is added, so you can search for it and pin it.)
+.PARAMETER DesktopShortcut
+    Also put an aipcb Studio shortcut on the desktop (otherwise setup asks).
+.PARAMETER RemoveShortcuts
+    Only remove the Start menu and desktop shortcuts that setup made, then stop.
 
 .EXAMPLE
     .\setup.cmd
@@ -54,6 +60,9 @@ param(
     [switch]$SkipClaude,
     [switch]$Yes,
     [switch]$DryRun,
+    [switch]$NoShortcut,
+    [switch]$DesktopShortcut,
+    [switch]$RemoveShortcuts,
     [string]$Repo = 'Smartdude400/aipcb',
     [string]$FreeroutingVersion = '2.6.0'
 )
@@ -539,6 +548,45 @@ function Resolve-Studio {
     }
 }
 
+# ---------------------------------------------------------------------------------------------- shortcuts
+
+$ShortcutName = 'aipcb Studio.lnk'
+$StartMenuLink = Join-Path ([Environment]::GetFolderPath('Programs')) $ShortcutName   # this user's Start menu
+$DesktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) $ShortcutName
+
+function Set-Shortcut([string]$Link, [string]$Target) {
+    $shell = New-Object -ComObject WScript.Shell
+    $lnk = $shell.CreateShortcut($Link)
+    $lnk.TargetPath = $Target
+    $lnk.WorkingDirectory = $Root
+    $lnk.IconLocation = "$Target,0"
+    $lnk.Description = 'aipcb Studio: circuit boards as code, with an AI copilot'
+    $lnk.Save()
+}
+
+function Add-Shortcuts([string]$Studio) {
+    Write-Step 'Windows shortcuts'
+    if ($NoShortcut) { Write-Note 'Skipped (-NoShortcut).'; return }
+    if ($DryRun) { Write-Dry "add $StartMenuLink"; if ($DesktopShortcut) { Write-Dry "add $DesktopLink" }; return }
+    Set-Shortcut $StartMenuLink $Studio
+    Write-Ok 'Start menu: aipcb Studio (search for "aipcb" to open it, right-click it to pin it)'
+    $desktop = $DesktopShortcut -or (Test-Path -LiteralPath $DesktopLink)   # keep an existing one up to date
+    if (-not $desktop -and $script:Interactive) {
+        $desktop = (Read-Answer 'Also put a shortcut on the desktop? [y/N]') -match '^[Yy]'
+    }
+    if ($desktop) { Set-Shortcut $DesktopLink $Studio; Write-Ok 'Desktop: aipcb Studio' }
+    Write-Note 'To remove them: .\setup.cmd -RemoveShortcuts'
+}
+
+if ($RemoveShortcuts) {
+    foreach ($l in $StartMenuLink, $DesktopLink) {
+        if (Test-Path -LiteralPath $l) {
+            if ($DryRun) { Write-Dry "remove $l" } else { Remove-Item -LiteralPath $l -Force; Write-Host "Removed $l" }
+        }
+    }
+    return
+}
+
 # ---------------------------------------------------------------------------------------------- main
 
 Write-Host ''
@@ -610,6 +658,7 @@ if ($NoStudio) {
     if ($script:CargoFound -and -not $DryRun) { $config['AIPCB_CARGO'] = $script:CargoFound; Save-Config }
     if ($studio -and -not $DryRun) { Write-Ok "aipcb Studio: $studio" }
 }
+if ($studio) { Add-Shortcuts $studio }
 
 # ---------------------------------------------------------------------------------------------- summary
 
@@ -628,7 +677,10 @@ if ($tested) { Write-Host '  [ok] Test build and DRC of example_ldo passed' -For
 if (-not $DryRun) {
     Write-Host ''
     Write-Host 'Next:' -ForegroundColor White
-    if ($studio) { Write-Host "  Start aipcb Studio:   & `"$studio`"" }
+    if ($studio) {
+        $how = if ($NoShortcut) { "& `"$studio`"" } else { 'search for "aipcb" in the Start menu' }
+        Write-Host "  Start aipcb Studio:   $how"
+    }
     if ($claude) { Write-Host '  Sign in to Claude:    run  claude  once in a new terminal' }
     if ($uv) {
         $uvCmd = if (Find-OnPath 'uv') { 'uv' } else { "& `"$uv`"" }

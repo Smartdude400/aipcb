@@ -244,3 +244,165 @@ pub fn list_boards(root: &Path) -> Vec<String> {
     v.sort();
     v
 }
+
+// ---------------------------------------------------------------- projects (one board = one project)
+
+/// What the Home screen shows about a project, read from its circuit file and build outputs.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectInfo {
+    pub name: String,
+    /// First line of the circuit file's docstring.
+    pub title: String,
+    pub modified: Option<std::time::SystemTime>,
+    pub parts: usize,
+    pub nets: usize,
+    pub size: Option<(f32, f32)>,
+    /// (errors, warnings, unrouted) from the last DRC, if one ran.
+    pub drc: Option<(usize, usize, usize)>,
+    pub erc_errors: usize,
+    pub built: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct NetlistSummary {
+    parts: Vec<serde_json::Value>,
+    nets: Vec<String>,
+    board: Option<BoardSize>,
+    erc: Erc,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BoardSize {
+    width: f32,
+    height: f32,
+}
+
+/// The first line of a Python module docstring.
+pub fn docstring_title(src: &str) -> String {
+    let t = src.trim_start();
+    for q in ["\"\"\"", "'''"] {
+        if let Some(rest) = t.strip_prefix(q) {
+            return rest.lines().next().unwrap_or("").trim().trim_end_matches(q).trim().to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn scan_projects(root: &Path) -> Vec<ProjectInfo> {
+    let mut out: Vec<ProjectInfo> = list_boards(root)
+        .into_iter()
+        .map(|name| {
+            let f = BoardFiles::new(root, &name);
+            let src = std::fs::read_to_string(&f.circuit).unwrap_or_default();
+            let modified = [mtime(&f.circuit), mtime(&f.pcb), mtime(&f.view)].into_iter().flatten().max();
+            let mut p = ProjectInfo { title: docstring_title(&src), modified, ..Default::default() };
+            if let Some(n) = load_json::<NetlistSummary>(&f.netlist) {
+                p.parts = n.parts.len();
+                p.nets = n.nets.len();
+                p.erc_errors = n.erc.errors;
+                p.size = n.board.map(|b| (b.width, b.height));
+                p.built = true;
+            }
+            if let Some(d) = load_json::<Drc>(&f.drc) {
+                p.drc = Some((d.count("error"), d.count("warning"), d.unconnected_items.len()));
+            }
+            p.name = name;
+            p
+        })
+        .collect();
+    out.sort_by(|a, b| b.modified.cmp(&a.modified));
+    out
+}
+
+/// A valid project name: lowercase letters, digits and underscores, starting with a letter.
+pub fn valid_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Give the project a name.".into());
+    }
+    if !name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return Err("Start the name with a letter (a-z).".into());
+    }
+    if !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+        return Err("Use only a-z, 0-9 and _ (it becomes the file name).".into());
+    }
+    if name.len() > 40 {
+        return Err("Keep the name under 40 characters.".into());
+    }
+    Ok(())
+}
+
+/// A project name from free text: "USB-C 5V power board" -> "usb_c_5v_power_board".
+pub fn slugify(text: &str) -> String {
+    const SKIP: &[&str] = &["a", "an", "the", "with", "and", "for", "to", "of", "make", "build", "design", "create", "me", "i", "want", "please", "that", "on"];
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.to_ascii_lowercase())
+        .filter(|w| !w.is_empty() && !SKIP.contains(&w.as_str()))
+        .take(4)
+        .collect();
+    let mut s = words.join("_");
+    if !s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        s = format!("board_{s}").trim_end_matches('_').to_string();
+    }
+    s.chars().take(32).collect::<String>().trim_end_matches('_').to_string()
+}
+
+/// `base`, or `base_2`, `base_3`, ... whichever is not taken yet.
+pub fn unique_name(root: &Path, base: &str) -> String {
+    let taken = |n: &str| root.join("circuits").join(format!("{n}.py")).exists() || root.join("boards").join(n).exists();
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|i| format!("{base}_{i}")).find(|n| !taken(n)).unwrap()
+}
+
+fn check_free(root: &Path, name: &str) -> Result<(), String> {
+    valid_name(name)?;
+    if root.join("circuits").join(format!("{name}.py")).exists() || root.join("boards").join(name).exists() {
+        return Err(format!("A project named {name} already exists."));
+    }
+    Ok(())
+}
+
+/// Writes circuits/<name>.py: an empty SKiDL circuit with a board outline, ready to build.
+pub fn create_project(root: &Path, name: &str, width: f32, height: f32, description: &str) -> Result<PathBuf, String> {
+    check_free(root, name)?;
+    let title = description.lines().next().unwrap_or("").trim();
+    let title = if title.is_empty() { format!("{name}: new board.") } else { title.replace("\"\"\"", "'''") };
+    let rest: String = description.lines().skip(1).collect::<Vec<_>>().join("\n").replace("\"\"\"", "'''");
+    let doc = if rest.trim().is_empty() { title } else { format!("{title}\n\n{}", rest.trim()) };
+    let src = format!(
+        "\"\"\"{doc}\n\"\"\"\n\nfrom skidl import POWER, Net, Part  # noqa: F401\n\n\
+         BOARD = {{\"width\": {width}, \"height\": {height}}}  # mm\n\n\
+         # mm from board top-left: [x, y, rotation_deg, side]\n\
+         PLACEMENT = {{}}\n\n\
+         # Nets, for example:\n\
+         # gnd = Net(\"GND\")\n\
+         # gnd.drive = POWER\n\n\
+         # Parts, for example:\n\
+         # r1 = Part(\"Device\", \"R\", value=\"10k\", footprint=\"Resistor_SMD:R_0603_1608Metric\", lcsc=\"C25804\")\n\n\
+         # Connections, for example:\n\
+         # gnd += r1[2]\n"
+    );
+    let path = root.join("circuits").join(format!("{name}.py"));
+    std::fs::create_dir_all(root.join("circuits")).map_err(|e| e.to_string())?;
+    std::fs::write(&path, src).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Copies a project: the circuit file and the board layout (placement and routing). Build it afterwards.
+pub fn duplicate_project(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    check_free(root, to)?;
+    let src = BoardFiles::new(root, from);
+    let dst = BoardFiles::new(root, to);
+    std::fs::copy(&src.circuit, &dst.circuit).map_err(|e| format!("Copying the circuit failed: {e}"))?;
+    if src.pcb.exists() {
+        if let Some(d) = dst.pcb.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::copy(&src.pcb, &dst.pcb).map_err(|e| format!("Copying the board failed: {e}"))?;
+    }
+    Ok(())
+}

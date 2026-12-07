@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.1 (2026-12-06)
+
+- **Fixed: the Copilot kept "Writing…" after the answer was done** with OpenAI-compatible backends (local models
+  especially), so you had to press Stop. A reply chunk ending in a character like →, µ or Ω crashed the reader. If an AI
+  run ever ends without saying so, Studio now ends it too and says so in the chat.
+- **Home screen in aipcb Studio.** Studio opens on a start screen where you create and open projects:
+  - Describe a board and press **Create with AI**. The Copilot picks the parts, writes the circuit, places, routes and
+    checks it.
+  - **New project**: a blank board, a copy of another project, or a description for the AI.
+  - **Projects**: every board as a card with a preview and its check state, plus search, Open in KiCad, Duplicate and
+    Show in folder.
+  - **Templates**: copy a project, or start from one of six board ideas.
+  - **Settings**: the AI backend, the tool paths (shown with their versions, editable, saved to `aipcb.local.json`),
+    the project folder, start on Home or on the last project, and a check for updates.
+  - The logo in the top bar, the board menu and the command palette (Ctrl+K) all lead back to Home.
+- **The Copilot can start new boards.** Ask for a separate board in the chat, or use **Start a new board**. The AI
+  writes `circuits/<name>.py` and builds it, and Studio opens the new board by itself. OpenAI-compatible backends get
+  an optional `board` argument on `run_pipeline` for this.
+- Setup adds aipcb Studio to the Start menu, so you can search for "aipcb" and pin it. It asks whether you also want a
+  desktop shortcut. Options: `-NoShortcut`, `-DesktopShortcut`, `-RemoveShortcuts`.
+- aipcb Studio has an app icon (the exe, the window and the taskbar).
+
 ## 0.1.0 (2026-12-06)
 
 The first release: design circuit boards in Python, with KiCad 10 doing the board work and an AI copilot in a desktop app.

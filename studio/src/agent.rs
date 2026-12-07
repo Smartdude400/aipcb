@@ -79,7 +79,11 @@ Use the project's pipeline (uv run tools/build.py, autoroute.py, check.py, rende
 run build (add --place if you changed PLACEMENT), then check. Always refer to parts by reference designator \
 (U1, C2, J1) so the app can link them, and to nets by name (+3V3, GND). Keep answers concise and concrete: short \
 paragraphs or bullets. When the user only asks to explain or review, do not modify files. Each user message starts \
-with an [aipcb context] block describing the board and the user's current selection in the app.";
+with an [aipcb context] block describing the board and the user's current selection in the app. \
+To start a NEW board (when the user asks for a new or separate design), pick a short lowercase name (a-z, 0-9, _; \
+not an existing board), write circuits/<name>.py as a SKiDL circuit with BOARD and PLACEMENT like the other \
+circuits, then run uv run tools/build.py <name> --place. The app opens the new board by itself once it is built. \
+A board you were asked to design from a description starts as an empty circuit file: fill it in.";
 
 /// Locate a Claude Code executable that can run headless with the user's own login.
 pub fn find_claude() -> Option<PathBuf> {

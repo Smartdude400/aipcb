@@ -25,7 +25,9 @@ Setup looks for uv, KiCad 10, Freerouting CLI 2.6.0 and Claude Code, and for Rus
 one it can't find, it asks whether to install it, use a copy you already have (you type its path), or skip it.
 Downloads come from each project's official source. Files from GitHub releases are checked against their published
 SHA-256. Setup then installs the Python packages (`uv sync`), builds and checks the example board, and builds aipcb
-Studio. If Rust isn't installed, it uses or downloads the ready-made Studio instead.
+Studio. If Rust isn't installed, it uses or downloads the ready-made Studio instead. Finally it adds **aipcb Studio**
+to the Start menu, so you can search for "aipcb" to open it or pin it to the taskbar, and asks whether you also want a
+desktop shortcut.
 
 The paths are saved in `aipcb.local.json` (not committed). The pipeline scripts and Studio read it. An environment
 variable with the same name (`KICAD_HOME`, `FREEROUTING_CLI`, `UV`, `CLAUDE_BIN`) overrides a value. Run setup again
@@ -41,11 +43,24 @@ at any time to change a path.
 | `-SkipClaude` | Don't install Claude Code (use an OpenAI-compatible endpoint in Studio) |
 | `-Yes` | Don't ask: install whatever is missing |
 | `-DryRun` | Only show what was found and what would be done |
+| `-NoShortcut` | Don't add aipcb Studio to the Start menu |
+| `-DesktopShortcut` | Also put a shortcut on the desktop (otherwise setup asks) |
+| `-RemoveShortcuts` | Only remove the shortcuts setup made |
 
 Example: `.\setup.cmd -KicadPath "D:\KiCad\10.0" -FreeroutingPath "D:\Tools\freerouting-cli.exe"`.
 
 ## aipcb Studio (desktop app)
 `studio\target\release\aipcb-studio.exe`: a Rust app to view boards and work with Claude on them.
+- **Home (start screen):** Studio opens here, and the logo or "aipcb" in the top bar brings you back. Describe a board
+  in the big box and press **Create with AI**: Studio creates the project and the Copilot picks the parts, writes the
+  circuit, places, routes and checks it while you watch. **New project** starts a blank board, copies a project or
+  hands a description to the AI. Also on the left: **Projects** (every board as a card with a preview, its size and
+  check state; right-click to open in KiCad, duplicate or show in Explorer), **Templates** (copy a project or pick a
+  board idea for the AI), **Settings** (AI backend; the tool paths from `aipcb.local.json`, which you can change and
+  check; the project folder; whether Studio starts on Home or reopens the last project; check for updates).
+- **New boards from the Copilot:** in the editor too, ask for a separate board ("make a new board for a USB-C
+  charger") or use **Start a new board**. The AI writes `circuits/<name>.py` and builds it, and Studio opens the new
+  board on its own as soon as it exists.
 - **Layout:** the top bar has the board picker with a status line (what is running, ERC/DRC state), the view switch
   Schematic | Code | PCB, and every pipeline step as a button: Build, Route, Check, Render, KiCad ↗ and Export (fab
   files). Copilot is on the left. The canvas is in the middle. Objects, Nets and Checks are on the right, with
@@ -72,7 +87,8 @@ Example: `.\setup.cmd -KicadPath "D:\KiCad\10.0" -FreeroutingPath "D:\Tools\free
   fly to it. Click a part to select it. Views (top right): Iso/Top/Bottom/Front/Side. Parts, X-ray, Spin and Explode
   at the top left. The model is re-exported from KiCad when the board changes. "Photo renders" shows KiCad's
   ray-traced pictures.
-- **Ctrl+K:** command palette. Run pipeline steps, jump to a part or net, switch AI backend, or type a question.
+- **Ctrl+K:** command palette. Run pipeline steps, open another project, start a new one, go Home or to Settings,
+  jump to a part or net, switch AI backend, or type a question.
 - **Right-click** a part on the PCB or in 3D: explain, change, review, zoom, show in the other view.
 - **Right panel:** Objects (parts, filterable), Nets (click to highlight) and Checks (ERC/DRC results; click an
   issue to jump to it, "Ask … to fix" sends them to the AI). Inspect shows the selected parts with pad-to-net

@@ -96,11 +96,15 @@ pub struct Config {
     pub active: String,
     pub endpoints: Vec<Endpoint>,
     pub explode: f32,
+    /// Projects opened in Studio, most recent first.
+    pub recent: Vec<String>,
+    /// Show the Home screen at startup (otherwise reopen the last project).
+    pub home_on_start: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { active: "claude-code".into(), endpoints: Vec::new(), explode: 0.0 }
+        Self { active: "claude-code".into(), endpoints: Vec::new(), explode: 0.0, recent: Vec::new(), home_on_start: true }
     }
 }
 
@@ -153,7 +157,7 @@ pub fn url(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/'))
 }
 
-fn get_json(ag: &ureq::Agent, url: &str, key: &str) -> Result<Value, String> {
+pub fn get_json(ag: &ureq::Agent, url: &str, key: &str) -> Result<Value, String> {
     let mut req = ag.get(url);
     if !key.is_empty() {
         req = req.header("Authorization", &format!("Bearer {key}"));

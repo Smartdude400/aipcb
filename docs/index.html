@@ -298,6 +298,19 @@
     <p class="intro rise">Written in Rust. The board, the 3D model, the circuit code and the AI sit in one window, and every action has a button you can always see.</p>
 
     <div class="rows">
+      <div class="row flip">
+        <div class="text rise">
+          <h3>Start with a sentence</h3>
+          <p>Studio opens on Home. Describe the board you want and press Create with AI: the Copilot picks the parts, writes the circuit, places and routes it and runs the checks while you watch. Or start blank, copy a project, or pick one of the board ideas.</p>
+          <ul>
+            <li>Every project as a card with a live preview and its check state</li>
+            <li>Ask for a new board in the Copilot at any time, and Studio opens it when it's built</li>
+            <li>Settings shows the tools it found, their versions and paths</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/home.webp" width="1600" height="960" loading="lazy" alt="The Home screen: a prompt box asking what to build, quick actions for a new project, templates and the project folder, and the recent projects with board previews"></div>
+      </div>
+
       <div class="row">
         <div class="text rise">
           <h3>Watch every step it takes</h3>
@@ -478,14 +491,14 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
         <div class="cmd rise">
           <h4><i>2</i>Run setup</h4>
           <div class="term"><pre><code><span class="p">&gt; </span>.\setup.cmd</code></pre><button class="btn small copy" type="button">Copy</button>
-            <p class="after">Or double-click it. For each tool it can't find, it asks: install it, use a copy you already have, or skip it. Then it tests the pipeline. Already have KiCad somewhere else? Run <code>.\setup.cmd -KicadPath "D:\KiCad\10.0"</code>. <code>-DryRun</code> shows what it would do.</p></div>
+            <p class="after">Or double-click it. For each tool it can't find, it asks: install it, use a copy you already have, or skip it. Then it tests the pipeline and adds aipcb Studio to the Start menu: search for &ldquo;aipcb&rdquo; to open it. Already have KiCad somewhere else? Run <code>.\setup.cmd -KicadPath "D:\KiCad\10.0"</code>. <code>-DryRun</code> shows what it would do.</p></div>
         </div>
         <div class="cmd rise">
           <h4><i>3</i>Route and check a board, or open Studio</h4>
           <div class="term"><pre><code><span class="p">&gt; </span>uv run tools/build.py example_ldo --place
 <span class="p">&gt; </span>uv run tools/autoroute.py example_ldo --pour GND
 <span class="p">&gt; </span>uv run tools/check.py example_ldo</code></pre><button class="btn small copy" type="button">Copy</button>
-            <p class="after">Setup prints where aipcb Studio is and offers to start it. Sign in to Claude Code by running <code>claude</code> once, or pick a local model under Connections in Studio: running servers show up by themselves.</p></div>
+            <p class="after">Open aipcb Studio from the Start menu. It starts on Home: describe a board and press Create with AI, or open the example. Sign in to Claude Code by running <code>claude</code> once, or pick a local model in Studio's Settings: running servers show up by themselves.</p></div>
         </div>
       </div>
     </div>

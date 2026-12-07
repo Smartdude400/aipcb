@@ -30,7 +30,8 @@ pub fn system_prompt(root: &Path, board: &str, tools: bool) -> String {
         "You act through the provided tools. To change the design: read circuits/<board>.py, edit it with edit_file \
          (exact text replacement), then run_pipeline build (args \"--place\" if you changed PLACEMENT), then run_pipeline \
          check. Use autoroute when routing is needed. Never invent tool results; call the tool. When the user only asks \
-         to explain or review, do not modify files."
+         to explain or review, do not modify files. For a new board, write_file circuits/<name>.py, then run_pipeline \
+         build with board set to <name> and args \"--place\"."
     } else {
         "This endpoint has no tool calling, so you cannot read or change files. Answer from the [aipcb context] and \
          the board data included with the message. If a change is needed, show the exact edit to circuits/<board>.py."
@@ -57,8 +58,8 @@ fn tool_specs() -> Value {
           json!({"dir": {"type": "string"}, "pattern": {"type": "string"}}), &[]),
         f("search", "Case-insensitive text search in project files. Returns path:line: text.",
           json!({"query": {"type": "string"}, "dir": {"type": "string"}}), &["query"]),
-        f("run_pipeline", "Run a pipeline step on the current board: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC), autoroute (args e.g. --pour GND, --clean), render, fab.",
-          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab"]}, "args": {"type": "string"}}), &["step"]),
+        f("run_pipeline", "Run a pipeline step: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC), autoroute (args e.g. --pour GND, --clean), render, fab. Runs on the current board unless board names another one (circuits/<board>.py must exist).",
+          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
         f("board_info", "Parts (value, footprint, LCSC, pin to net), nets, ERC and DRC results of the current board.",
           json!({}), &[]),
     ])
@@ -84,7 +85,21 @@ pub fn start(req: Request, ctx: egui::Context) -> AgentRun {
             let t0 = Instant::now();
             let out = Out { tx: tx.clone(), ctx: ctx.clone() };
             out.send(AgentEvent::Session(format!("{}:{}", req.ep.id, req.ep.model)));
-            let (result, is_error, turns, history) = run(&req, &out, &cancel, &child);
+            // A panic here must still end the run, or the app would wait for an answer forever.
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&req, &out, &cancel, &child)));
+            let (result, is_error, turns, history) = match ran {
+                Ok(r) => r,
+                Err(p) => {
+                    let why = p
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| p.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown error".into());
+                    let msg = format!("The AI run failed inside Studio: {why}");
+                    out.send(AgentEvent::Stderr(msg.clone()));
+                    (msg, true, 0, req.history.clone())
+                }
+            };
             out.send(AgentEvent::History(history));
             out.send(AgentEvent::Done {
                 result,
@@ -102,6 +117,32 @@ pub fn start(req: Request, ctx: egui::Context) -> AgentRun {
 struct Out {
     tx: Sender<AgentEvent>,
     ctx: egui::Context,
+}
+
+/// AIPCB_STREAM_LOG=<file>: append every streamed line, with its time, to a file (to debug servers).
+struct StreamLog {
+    file: Option<Mutex<std::fs::File>>,
+    t0: Instant,
+}
+impl StreamLog {
+    fn open() -> Self {
+        let file = std::env::var_os("AIPCB_STREAM_LOG")
+            .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
+            .map(Mutex::new);
+        Self { file, t0: Instant::now() }
+    }
+    fn line(&self, turn: usize, text: &str) {
+        if let Some(f) = &self.file {
+            use std::io::Write;
+            let mut cut = text.len().min(400);
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if let Ok(mut f) = f.lock() {
+                let _ = writeln!(f, "{:8.2}s turn {turn}: {}", self.t0.elapsed().as_secs_f64(), &text[..cut]);
+            }
+        }
+    }
 }
 impl Out {
     fn send(&self, e: AgentEvent) {
@@ -126,6 +167,8 @@ fn run(
     let key = req.ep.key();
     let http = providers::stream_agent();
     let mut last_text = String::new();
+    let log = StreamLog::open();
+    log.line(0, &format!("start: {} model {}", req.ep.base_url, req.ep.model));
 
     for turn in 0..MAX_TURNS {
         if cancel.load(Ordering::SeqCst) {
@@ -161,37 +204,42 @@ fn run(
         let mut buf = BufReader::new(reader);
         let mut line = String::new();
         let mut raw = String::new(); // for servers that ignore stream=true
-        loop {
+        log.line(turn, &format!("request sent, HTTP {status}"));
+        let end = loop {
             if cancel.load(Ordering::SeqCst) {
-                break;
+                break "cancelled";
             }
             line.clear();
             match buf.read_line(&mut line) {
-                Ok(0) => break,
+                Ok(0) => break "stream closed",
                 Ok(_) => {}
                 Err(e) => {
                     out.send(AgentEvent::Stderr(format!("stream error: {e}")));
-                    break;
+                    break "stream error";
                 }
             }
             let l = line.trim();
+            if !l.is_empty() {
+                log.line(turn, l);
+            }
             if let Some(data) = l.strip_prefix("data:") {
                 let data = data.trim();
                 if data == "[DONE]" {
-                    break;
+                    break "[DONE]";
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
                     if let Some(err) = v.get("error") {
                         out.send(AgentEvent::Stderr(err.to_string()));
                     }
                     if stream.chunk(&v, out) {
-                        break; // finish_reason: the message is complete, even if the server keeps the stream open
+                        break "finish_reason"; // the message is complete, even if the server keeps the stream open
                     }
                 }
             } else if !l.is_empty() && !l.starts_with(':') && !l.starts_with("event:") {
                 raw.push_str(l);
             }
-        }
+        };
+        log.line(turn, &format!("end of message: {end}; {} chars of text, {} tool calls", stream.text.len(), stream.calls.len()));
         if !raw.is_empty() && stream.text.is_empty() && stream.calls.is_empty() {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 stream.whole(&v, out);
@@ -316,7 +364,8 @@ impl Stream {
         // hold back a possible partial "<think>" tag at the end
         let mut end = vis.len();
         for k in 1..7 {
-            if vis.len() >= k && "<think>".starts_with(&vis[vis.len() - k..]) && vis.is_char_boundary(vis.len() - k) {
+            // check the boundary first: slicing inside a multi-byte character (→, µ, Ω) panics
+            if vis.len() >= k && vis.is_char_boundary(vis.len() - k) && "<think>".starts_with(&vis[vis.len() - k..]) {
                 end = vis.len() - k;
             }
         }
@@ -371,7 +420,10 @@ fn ui_view(name: &str, a: &Value, board: &str) -> (String, Value) {
         "write_file" => ("Write".into(), json!({"file_path": s("path"), "content": clip(&s("content"), 2000)})),
         "list_files" => ("Glob".into(), json!({"pattern": format!("{}/{}", s("dir"), s("pattern"))})),
         "search" => ("Grep".into(), json!({"pattern": s("query")})),
-        "run_pipeline" => ("Bash".into(), json!({"command": format!("uv run tools/{}.py {board} {}", s("step"), s("args")).trim().to_string()})),
+        "run_pipeline" => {
+            let b = a.get("board").and_then(|v| v.as_str()).map(str::trim).filter(|b| !b.is_empty()).unwrap_or(board);
+            ("Bash".into(), json!({"command": format!("uv run tools/{}.py {b} {}", s("step"), s("args")).trim().to_string()}))
+        }
         "board_info" => ("BoardInfo".into(), json!({"board": board})),
         other => (other.to_string(), a.clone()),
     }
@@ -494,7 +546,17 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, cancel: &AtomicBool,
             if let Some(bad) = args.iter().find(|t| !t.chars().all(|c| c.is_ascii_alphanumeric() || "-_+.,=".contains(c))) {
                 return Err(format!("Argument not allowed: {bad}"));
             }
-            run_uv(root, &step, board, &args, cancel, child)
+            let target = match s("board").trim() {
+                "" => board.to_string(),
+                b => {
+                    crate::model::valid_name(b)?;
+                    if !root.join("circuits").join(format!("{b}.py")).is_file() {
+                        return Err(format!("circuits/{b}.py does not exist. Write it first."));
+                    }
+                    b.to_string()
+                }
+            };
+            run_uv(root, &step, &target, &args, cancel, child)
         }
         "board_info" => Ok(board_info(root, board)),
         other => Err(format!("Unknown tool {other}")),
@@ -644,4 +706,41 @@ pub fn board_info(root: &Path, board: &str) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(chunks: &[&str]) -> String {
+        let (tx, rx) = channel();
+        let out = Out { tx, ctx: egui::Context::default() };
+        let mut s = Stream::default();
+        for c in chunks {
+            let v = json!({"choices": [{"delta": {"content": c}, "finish_reason": null}]});
+            assert!(!s.chunk(&v, &out));
+        }
+        assert!(s.chunk(&json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}), &out));
+        s.flush(&out);
+        drop(out);
+        rx.iter()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn multibyte_chunk_ends_do_not_panic() {
+        // a chunk ending in a multi-byte character used to panic and leave the app "Writing…" forever
+        let text = feed(&["J1 (power in) →", " U1 →", " C2: 10 µ", "F, 1 kΩ", " at 25 °", "C"]);
+        assert_eq!(text, "J1 (power in) → U1 → C2: 10 µF, 1 kΩ at 25 °C");
+    }
+
+    #[test]
+    fn think_blocks_are_hidden_even_when_split() {
+        let text = feed(&["<thi", "nk>plan → parts</th", "ink>Answer: 3.3 V →", " done"]);
+        assert_eq!(text, "Answer: 3.3 V → done");
+    }
 }

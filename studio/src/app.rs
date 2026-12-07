@@ -133,12 +133,41 @@ pub struct Studio {
     screenshot: Option<PathBuf>,
     stop_after: Option<f32>, // AIPCB_STOP_AFTER=<s>: press Stop after s seconds (testing)
     shot_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+
+    // Home screen (home.rs): None = the board editor is showing
+    home: Option<home::Page>,
+    projects: Vec<model::ProjectInfo>,
+    projects_scanned: Instant,
+    thumbs: std::collections::HashMap<String, (Option<SystemTime>, Option<(View, Cache)>)>,
+    new_project: Option<home::NewProject>,
+    home_prompt: String,
+    home_name: String,
+    home_name_edited: bool,
+    home_error: String,
+    project_filter: String,
+    tools: Vec<home::ToolStatus>,
+    tools_rx: Option<Receiver<Vec<home::ToolStatus>>>,
+    tool_edit: Vec<String>,
+    restart_needed: bool,
+    update: home::Update,
+    update_rx: Option<Receiver<home::Update>>,
+    // boards that existed when the current AI run started: a new one it builds is opened when ready
+    boards_before_run: Option<BTreeSet<String>>,
+    boards_scanned: Instant,
 }
 
 impl Studio {
     pub fn new(root: PathBuf, ctx: egui::Context) -> Self {
         let boards = model::list_boards(&root);
-        let board = boards.first().cloned().unwrap_or_default();
+        let cfg = Config::load();
+        // the last board opened, if it still exists
+        let board = cfg
+            .recent
+            .iter()
+            .find(|r| boards.contains(r))
+            .or(boards.first())
+            .cloned()
+            .unwrap_or_default();
         let kicad_home = std::env::var("KICAD_HOME").map(PathBuf::from).unwrap_or_else(|_| {
             // Per-user install first, then the all-users one.
             let per_user = PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Programs\\KiCad\\10.0");
@@ -198,7 +227,7 @@ impl Studio {
             jobs: Vec::new(),
             kicad_py: kicad_home.join("bin\\python.exe"),
             kicad_cli: kicad_home.join("bin\\kicad-cli.exe"),
-            cfg: Config::load(),
+            cfg,
             discovered: Vec::new(),
             discover_rx: None,
             env_keys: providers::env_keys(),
@@ -223,7 +252,26 @@ impl Studio {
             screenshot: std::env::var("AIPCB_SCREENSHOT").ok().map(PathBuf::from),
             stop_after: std::env::var("AIPCB_STOP_AFTER").ok().and_then(|s| s.parse().ok()),
             shot_done: Default::default(),
+            home: None,
+            projects: Vec::new(),
+            projects_scanned: Instant::now() - std::time::Duration::from_secs(10),
+            thumbs: Default::default(),
+            new_project: None,
+            home_prompt: String::new(),
+            home_name: String::new(),
+            home_name_edited: false,
+            home_error: String::new(),
+            project_filter: String::new(),
+            tools: Vec::new(),
+            tools_rx: None,
+            tool_edit: Vec::new(),
+            restart_needed: false,
+            update: home::Update::Idle,
+            update_rx: None,
+            boards_before_run: None,
+            boards_scanned: Instant::now(),
         };
+        s.check_tools();
         s.poll_files(true);
         if let Ok(sel) = std::env::var("AIPCB_SELECT") {
             s.selection = sel.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
@@ -242,6 +290,25 @@ impl Studio {
             Ok("nets") => s.right_tab = RightTab::Nets,
             Ok("checks") => s.right_tab = RightTab::Checks,
             _ => {}
+        }
+        let editor_hook = ["AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some());
+        match std::env::var("AIPCB_HOME").as_deref() {
+            Ok("projects") => s.home = Some(home::Page::Projects),
+            Ok("templates") => s.home = Some(home::Page::Templates),
+            Ok("settings") => s.home = Some(home::Page::Settings),
+            Ok("new") => {
+                s.home = Some(home::Page::Home);
+                s.new_project = Some(home::NewProject::new(home::Start::Ai));
+            }
+            Ok("0") | Ok("off") => {}
+            Ok(_) => s.home = Some(home::Page::Home),
+            Err(_) if s.cfg.home_on_start && !editor_hook => s.home = Some(home::Page::Home),
+            Err(_) => {}
+        }
+        if s.boards.is_empty() && s.home.is_none() && !editor_hook {
+            s.home = Some(home::Page::Home); // nothing to edit yet
         }
         s.discover_rx = Some(providers::discover(s.ctx.clone()));
         s.conn_sel = s.cfg.active.clone();
@@ -266,6 +333,19 @@ impl Studio {
         // Test hooks: AIPCB_RUN=check|build|... runs a pipeline step, AIPCB_ASK="..." sends a prompt.
         if let Ok(step) = std::env::var("AIPCB_RUN") {
             s.run_tool(&format!("{}{}", step[..1].to_uppercase(), &step[1..]), &format!("{step}.py"), &[]);
+        }
+        // AIPCB_CREATE=blank:<name> | copy:<from>:<name> | ai:<name>:<description> creates a project (testing)
+        if let Ok(spec) = std::env::var("AIPCB_CREATE") {
+            let parts: Vec<&str> = spec.splitn(3, ':').collect();
+            let r = match parts.as_slice() {
+                ["blank", name] => s.create_project(name, &home::Start::Blank, "", 50.0, 40.0),
+                ["copy", from, name] => s.create_project(name, &home::Start::Copy(from.to_string()), "", 50.0, 40.0),
+                ["ai", name, desc] => s.create_project(name, &home::Start::Ai, desc, 50.0, 40.0),
+                _ => Err(format!("bad AIPCB_CREATE: {spec}")),
+            };
+            if let Err(e) = r {
+                eprintln!("AIPCB_CREATE: {e}");
+            }
         }
         if let Ok(q) = std::env::var("AIPCB_ASK") {
             if std::env::var("AIPCB_ENDPOINT").is_ok() {
@@ -299,6 +379,7 @@ impl Studio {
             return;
         }
         self.board = name;
+        self.remember(&self.board.clone());
         self.files = BoardFiles::new(&self.root, &self.board);
         self.view = None;
         self.drc = None;
@@ -310,6 +391,51 @@ impl Studio {
         self.need_fit = true;
         self.poll_files(true);
         self.ctx.forget_all_images();
+    }
+
+    /// While the AI runs, look for boards it creates (new circuits/<name>.py) and open each one as soon as its
+    /// view exists, keeping the conversation going.
+    fn watch_new_boards(&mut self) {
+        let running = self.agent.is_some();
+        if !running && self.boards_before_run.is_none() {
+            return;
+        }
+        if running && self.boards_before_run.is_none() {
+            self.boards_before_run = Some(model::list_boards(&self.root).into_iter().collect());
+            self.boards_scanned = Instant::now();
+            return;
+        }
+        if running && self.boards_scanned.elapsed().as_millis() < 1000 {
+            return;
+        }
+        self.boards_scanned = Instant::now();
+        let now = model::list_boards(&self.root);
+        let before = self.boards_before_run.clone().unwrap_or_default();
+        let mut opened = None;
+        for b in now.iter().filter(|b| !before.contains(*b)) {
+            if BoardFiles::new(&self.root, b).view.exists() {
+                opened = Some(b.clone());
+            }
+        }
+        if now != self.boards {
+            self.boards = now;
+        }
+        if let Some(b) = opened {
+            if let Some(set) = &mut self.boards_before_run {
+                set.insert(b.clone());
+            }
+            if b != self.board {
+                let session = self.session.take();
+                self.switch_board(b.clone());
+                self.session = session; // same conversation, now about the new board
+                self.home = None;
+                self.chat.push(ChatItem::Note { text: format!("Opened the new board {b}."), color: theme::ACCENT });
+                self.toast(format!("Opened {b}"), theme::ACCENT);
+            }
+        }
+        if !running {
+            self.boards_before_run = None;
+        }
     }
 
     // -------------------------------------------------------------- file watching
@@ -435,6 +561,10 @@ impl Studio {
             "board: {b} (circuit circuits/{b}.py, layout boards/{b}/{b}.kicad_pcb)\n",
             b = self.board
         );
+        let others: Vec<&str> = self.boards.iter().filter(|b| **b != self.board).map(|b| b.as_str()).collect();
+        if !others.is_empty() {
+            s += &format!("other boards: {}\n", others.join(", "));
+        }
         if let Some(v) = &self.view {
             s += &format!(
                 "board size: {:.1} x {:.1} mm, {} parts, {} nets\n",
@@ -682,9 +812,14 @@ impl Studio {
     fn pump_agent(&mut self) {
         let Some(run) = &self.agent else { return };
         let mut events = Vec::new();
-        while let Ok(ev) = run.rx.try_recv() {
-            events.push(ev);
-        }
+        // Disconnected: every sender is gone, so nothing more can arrive (e.g. the agent thread died).
+        let lost = loop {
+            match run.rx.try_recv() {
+                Ok(ev) => events.push(ev),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+            }
+        };
         let mut exited = false;
         for ev in events {
             match ev {
@@ -783,6 +918,14 @@ impl Studio {
                     }
                 }
             }
+        }
+        if lost && !exited {
+            // the run ended without saying so: never leave the app "working"
+            self.chat.push(ChatItem::Note {
+                text: format!("{} stopped responding. Ask again, or try another model.", self.backend_name()),
+                color: theme::ERROR,
+            });
+            exited = true;
         }
         if exited {
             if let Some(a) = &self.agent {
@@ -993,7 +1136,11 @@ impl eframe::App for Studio {
         self.pump_jobs();
         self.pump_backends();
         self.poll_files(false);
-        self.ensure_glb();
+        self.pump_tools();
+        if self.home.is_none() {
+            self.ensure_glb();
+        }
+        self.watch_new_boards();
         if self.pending_ask.is_some() && self.config_rx.is_none() && self.discover_rx.is_none() {
             let q = self.pending_ask.take().unwrap();
             self.send(q);
@@ -1016,17 +1163,22 @@ impl eframe::App for Studio {
             self.palette_query.clear();
             self.palette_idx = 0;
         }
-        if esc && !self.palette_open && !self.show_connections {
+        if esc && !self.palette_open && !self.show_connections && self.home.is_none() && self.new_project.is_none() {
             self.selection.clear();
             self.hl_net = None;
             self.focus_marker = None;
         }
 
-        self.top_bar(ui, time);
-        self.chat_panel(ui, time);
-        self.right_panel(ui);
-        let rs = frame.wgpu_render_state().cloned();
-        self.center(ui, time, rs.as_ref());
+        if self.home.is_some() {
+            self.home_screen(ui, time);
+        } else {
+            self.top_bar(ui, time);
+            self.chat_panel(ui, time);
+            self.right_panel(ui);
+            let rs = frame.wgpu_render_state().cloned();
+            self.center(ui, time, rs.as_ref());
+        }
+        self.new_project_window(ui.ctx());
         self.connections_window(ui.ctx(), time);
         self.palette(ui.ctx());
         self.draw_toasts(ui.ctx());
@@ -1035,7 +1187,7 @@ impl eframe::App for Studio {
         if let Some(path) = self.screenshot.clone() {
             if self.shot_done.load(std::sync::atomic::Ordering::SeqCst) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if self.frame_no >= 40 && !self.shot_requested && self.jobs.is_empty() && self.agent.is_none() && self.config_rx.is_none() && self.discover_rx.is_none() && self.pending_ask.is_none() && !self.viewer.is_loading() {
+            } else if self.frame_no >= 40 && !self.shot_requested && self.tools_rx.is_none() && self.jobs.is_empty() && self.agent.is_none() && self.config_rx.is_none() && self.discover_rx.is_none() && self.pending_ask.is_none() && !self.viewer.is_loading() {
                 // wait until any startup job / agent run has finished, then let the UI settle
                 if self.settle_until.is_none() {
                     self.settle_until = Some(Instant::now() + std::time::Duration::from_millis(700));
@@ -1063,3 +1215,5 @@ impl eframe::App for Studio {
 mod ui;
 #[path = "dialogs.rs"]
 mod dialogs;
+#[path = "home.rs"]
+mod home;
