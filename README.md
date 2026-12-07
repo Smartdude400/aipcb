@@ -13,7 +13,7 @@ live: select a part, ask the AI to explain or change it, and see every step it t
 | ![Live 3D view](docs/assets/3d.webp) | ![The circuit code next to the board](docs/assets/code.webp) |
 | ![Net highlight and part details](docs/assets/net.webp) | ![AI connections: Claude Code or any OpenAI-compatible endpoint](docs/assets/connect.webp) |
 
-The project page is in [`docs/`](docs/index.html) (GitHub Pages: serve from the `docs` folder of `main`).
+**Project page: <https://smartdude400.github.io/aipcb/>** (built from [`docs/`](docs/index.html)).
 
 ## aipcb Studio (desktop app)
 `studio\target\release\aipcb-studio.exe`: a Rust app to view boards and work with Claude on them.
