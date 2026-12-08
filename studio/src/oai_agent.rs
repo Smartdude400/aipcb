@@ -31,7 +31,9 @@ pub fn system_prompt(root: &Path, board: &str, tools: bool) -> String {
          (exact text replacement), then run_pipeline build (args \"--place\" if you changed PLACEMENT), then run_pipeline \
          check. Use autoroute when routing is needed. Never invent tool results; call the tool. When the user only asks \
          to explain or review, do not modify files. For a new board, write_file circuits/<name>.py, then run_pipeline \
-         build with board set to <name> and args \"--place\"."
+         build with board set to <name> and args \"--place\". In this app the uv run tools/parts.py and footprint.py \
+         commands are the find_parts and check_footprint tools; use web_search and fetch_url for datasheets, pinouts, \
+         LCSC numbers and package dimensions."
     } else {
         "This endpoint has no tool calling, so you cannot read or change files. Answer from the [aipcb context] and \
          the board data included with the message. If a change is needed, show the exact edit to circuits/<board>.py."
@@ -62,6 +64,14 @@ fn tool_specs() -> Value {
           json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
         f("board_info", "Parts (value, footprint, LCSC, pin to net), nets, ERC and DRC results of the current board.",
           json!({}), &[]),
+        f("find_parts", "Search the parts libraries. command: search (KiCad symbols and footprints matching all words), symbols, footprints, pins (query = Lib:Symbol; lists pin numbers and names to connect by), lcsc (JLCPCB/LCSC stock, price, basic or extended), import (query = LCSC number like C6186; adds its symbol, footprint and 3D model to libs/).",
+          json!({"command": {"type": "string", "enum": ["search", "symbols", "footprints", "pins", "lcsc", "import"]}, "query": {"type": "string"}}), &["command", "query"]),
+        f("check_footprint", "Load a footprint (e.g. a custom one in libs/footprints/<Lib>.pretty), list its pads and size, warn about problems and render a preview. Use after writing or editing a .kicad_mod.",
+          json!({"footprint": {"type": "string", "description": "Lib:Name"}}), &["footprint"]),
+        f("web_search", "Search the web: datasheets, pinouts, LCSC numbers, application circuits, footprint dimensions, anything. Returns titles, URLs and snippets.",
+          json!({"query": {"type": "string"}}), &["query"]),
+        f("fetch_url", "Fetch a web page as plain text (HTML is converted). Long pages come in parts: pass offset to read further.",
+          json!({"url": {"type": "string"}, "offset": {"type": "integer"}}), &["url"]),
     ])
 }
 
@@ -72,6 +82,10 @@ pub struct Request {
     pub history: Vec<Value>,
     pub prompt: String,
     pub tools: bool,
+    /// Compact the history when it grows past this many tokens (estimated); 0 = never.
+    pub compact_tokens: usize,
+    /// Only compact the history now (the Compact button); no prompt is sent.
+    pub compact_only: bool,
 }
 
 pub fn start(req: Request, ctx: egui::Context) -> AgentRun {
@@ -159,6 +173,12 @@ fn run(
 ) -> (String, bool, usize, Vec<Value>) {
     let mut messages = vec![json!({"role": "system", "content": system_prompt(&req.root, &req.board, req.tools)})];
     messages.extend(req.history.iter().cloned());
+    if req.compact_only {
+        let limit = if req.compact_tokens == 0 { DEFAULT_COMPACT } else { req.compact_tokens };
+        let note = compact(&mut messages, limit, true, req, out);
+        let msg = note.unwrap_or_else(|| "The conversation is already short; nothing to compact.".into());
+        return (msg, false, 0, strip_system(messages));
+    }
     let mut prompt = req.prompt.clone();
     if !req.tools {
         prompt = format!("{prompt}\n\n[board data]\n{}", board_info(&req.root, &req.board));
@@ -168,11 +188,18 @@ fn run(
     let http = providers::stream_agent();
     let mut last_text = String::new();
     let log = StreamLog::open();
+    // run_pipeline may build the current board or one this run creates, never another existing project
+    let existing: Vec<String> = crate::model::list_boards(&req.root).into_iter().filter(|b| *b != req.board).collect();
     log.line(0, &format!("start: {} model {}", req.ep.base_url, req.ep.model));
 
     for turn in 0..MAX_TURNS {
         if cancel.load(Ordering::SeqCst) {
             return ("Stopped".into(), true, turn, strip_system(messages));
+        }
+        if req.compact_tokens > 0 {
+            if let Some(note) = compact(&mut messages, req.compact_tokens, false, req, out) {
+                out.send(AgentEvent::Note(note));
+            }
         }
         let msg_id = format!("oai-{turn}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
         out.send(AgentEvent::MessageStart(msg_id.clone()));
@@ -268,12 +295,144 @@ fn run(
             let args: Value = serde_json::from_str(&c.args).unwrap_or(json!({}));
             let (ui_name, ui_input) = ui_view(&c.name, &args, &req.board);
             out.send(AgentEvent::ToolUse { id: c.id.clone(), name: ui_name, input: ui_input });
-            let (output, is_error) = execute(&c.name, &args, &req.root, &req.board, cancel, child);
+            let (output, is_error) = execute(&c.name, &args, &req.root, &req.board, &existing, cancel, child);
             out.send(AgentEvent::ToolResult { id: c.id.clone(), output: output.clone(), is_error });
             messages.push(json!({"role": "tool", "tool_call_id": c.id, "content": clip(&output, 12000)}));
         }
     }
-    (format!("{last_text}\n\n(stopped after {MAX_TURNS} steps)"), false, MAX_TURNS, strip_system(messages))
+    let note = format!(
+        "Stopped after {MAX_TURNS} steps without a final answer. Say \"continue\" to let it go on, or ask what it has done so far."
+    );
+    out.send(AgentEvent::Note(note.clone()));
+    let result = if last_text.is_empty() { note } else { format!("{last_text}\n\n({note})") };
+    (result, false, MAX_TURNS, strip_system(messages))
+}
+
+// ------------------------------------------------------------------------------------- compaction
+
+pub const DEFAULT_COMPACT: usize = 24_000;
+
+/// Rough token count of the conversation (about 4 characters per token, the same for every model).
+pub fn estimate_tokens(m: &[Value]) -> usize {
+    m.iter().filter(|v| v["role"] != "system").map(|v| v.to_string().len()).sum::<usize>() / 4
+}
+
+const SUMMARY_PROMPT: &str = "You compress a conversation between a user and an AI that designs printed circuit boards \
+in a SKiDL + KiCad project, so the AI can continue the work without the full history. Write a compact summary in \
+plain text: what the user asked for (their words where exact wording matters), decisions made, parts chosen (reference, \
+value, footprint, LCSC number), files written or changed, the latest ERC/DRC state, open problems and the next steps. \
+Keep numbers, names and paths exact. No preamble.";
+
+fn text_of(v: &Value) -> String {
+    match &v["content"] {
+        Value::String(s) => s.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Keep the history under `limit` tokens: first shorten old tool outputs, then replace the older part of the
+/// conversation with a summary written by the model. Returns a note for the chat when something changed.
+fn compact(messages: &mut Vec<Value>, limit: usize, force: bool, req: &Request, out: &Out) -> Option<String> {
+    let before = estimate_tokens(messages);
+    if !force && before <= limit {
+        return None;
+    }
+    // 1. old tool results and file contents the model wrote are the bulk; the recent ones stay whole
+    let keep_from = messages.len().saturating_sub(8);
+    for m in messages[1..keep_from.max(1)].iter_mut() {
+        if m["role"] == "tool" {
+            let t = text_of(m);
+            if t.len() > 600 {
+                m["content"] = Value::String(format!("{} [shortened]", clip(&t, 600)));
+            }
+        }
+        if let Some(calls) = m.get_mut("tool_calls").and_then(|c| c.as_array_mut()) {
+            for c in calls {
+                if let Some(a) = c["function"]["arguments"].as_str().filter(|a| a.len() > 600).map(String::from) {
+                    c["function"]["arguments"] = Value::String(json!({"shortened": clip(&a, 500)}).to_string());
+                }
+            }
+        }
+    }
+    let clipped = estimate_tokens(messages);
+    if !force && clipped <= limit * 3 / 4 {
+        return Some(format!("Conversation trimmed: about {}k → {}k tokens (old tool outputs shortened)", k(before), k(clipped)));
+    }
+
+    // 2. summarize everything before a cut that leaves about a third of the budget for the recent part
+    let target = (limit / 3).min(if force { clipped / 3 } else { usize::MAX });
+    let n = messages.len();
+    let ok_cut = |i: usize| messages[i]["role"] == "user" || messages[i]["role"] == "assistant";
+    let mut cut = None;
+    for i in 2..n {
+        if ok_cut(i) && estimate_tokens(&messages[i..]) <= target {
+            cut = Some(i);
+            break;
+        }
+    }
+    let cut = cut.or_else(|| (2..n).rev().find(|&i| ok_cut(i)))?; // the last message alone is over the target
+    out.send(AgentEvent::Status("Compacting the conversation…".into()));
+
+    let mut transcript = String::new();
+    for m in &messages[1..cut] {
+        let role = m["role"].as_str().unwrap_or("?");
+        let t = text_of(m);
+        match role {
+            "tool" => transcript += &format!("TOOL RESULT: {}\n", clip(&t, 800)),
+            _ => {
+                if !t.trim().is_empty() {
+                    transcript += &format!("{}: {}\n", role.to_uppercase(), clip(&t, 4000));
+                }
+                for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    transcript += &format!("ASSISTANT CALLED {}({})\n", c["function"]["name"].as_str().unwrap_or("?"), clip(c["function"]["arguments"].as_str().unwrap_or(""), 300));
+                }
+            }
+        }
+    }
+    let budget = limit * 3; // characters, about 3/4 of the token budget
+    if transcript.len() > budget {
+        let head = clip(&transcript, budget / 4);
+        let t = tail(&transcript, budget * 3 / 4);
+        transcript = format!("{head}\n[…]\n{t}");
+    }
+    let summary = match summarize(req, &transcript) {
+        Ok(s) => s,
+        Err(e) => {
+            let asks: Vec<String> = messages[1..cut].iter().filter(|m| m["role"] == "user").map(|m| format!("- {}", clip(&text_of(m), 300))).collect();
+            format!("(The earlier messages were dropped to save space; a summary could not be written: {e}.) The user had asked:\n{}", asks.join("\n"))
+        }
+    };
+    let summary = format!("[Summary of the earlier conversation]\n{}\n[End of summary]", summary.trim());
+    let mut rest: Vec<Value> = messages.drain(cut..).collect();
+    messages.truncate(1);
+    if rest.first().is_some_and(|m| m["role"] == "user") {
+        let t = text_of(&rest[0]);
+        rest[0]["content"] = Value::String(format!("{summary}\n\n{t}"));
+    } else {
+        messages.push(json!({"role": "user", "content": summary}));
+    }
+    messages.extend(rest);
+    let after = estimate_tokens(messages);
+    Some(format!("Conversation compacted: about {}k → {}k tokens (older messages summarized)", k(before), k(after)))
+}
+
+fn k(t: usize) -> String {
+    format!("{:.1}", t as f64 / 1000.0).trim_end_matches(".0").to_string()
+}
+
+fn summarize(req: &Request, transcript: &str) -> Result<String, String> {
+    let body = json!({"model": req.ep.model, "stream": false, "max_tokens": 1500, "messages": [
+        {"role": "system", "content": SUMMARY_PROMPT},
+        {"role": "user", "content": format!("Summarize this conversation:\n\n{transcript}")},
+    ]});
+    let ag = providers::agent(Some(Duration::from_secs(240)));
+    let (status, v) = providers::post_json(&ag, &providers::url(&req.ep.base_url, "chat/completions"), &req.ep.key(), &body)?;
+    if status >= 400 {
+        return Err(format!("HTTP {status}"));
+    }
+    let text = strip_think(v["choices"][0]["message"]["content"].as_str().unwrap_or(""));
+    if text.trim().is_empty() { Err("empty answer".into()) } else { Ok(text) }
 }
 
 fn strip_system(mut m: Vec<Value>) -> Vec<Value> {
@@ -425,6 +584,10 @@ fn ui_view(name: &str, a: &Value, board: &str) -> (String, Value) {
             ("Bash".into(), json!({"command": format!("uv run tools/{}.py {b} {}", s("step"), s("args")).trim().to_string()}))
         }
         "board_info" => ("BoardInfo".into(), json!({"board": board})),
+        "find_parts" => ("Bash".into(), json!({"command": format!("uv run tools/parts.py {} {}", s("command"), s("query"))})),
+        "check_footprint" => ("Bash".into(), json!({"command": format!("uv run tools/footprint.py check {}", s("footprint"))})),
+        "web_search" => ("WebSearch".into(), json!({"query": s("query")})),
+        "fetch_url" => ("WebFetch".into(), json!({"url": s("url")})),
         other => (other.to_string(), a.clone()),
     }
 }
@@ -456,7 +619,7 @@ fn writable(root: &Path, path: &Path) -> Result<(), String> {
     }
 }
 
-fn execute(name: &str, a: &Value, root: &Path, board: &str, cancel: &AtomicBool, child: &Arc<Mutex<Option<std::process::Child>>>) -> (String, bool) {
+fn execute(name: &str, a: &Value, root: &Path, board: &str, existing: &[String], cancel: &AtomicBool, child: &Arc<Mutex<Option<std::process::Child>>>) -> (String, bool) {
     let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let r: Result<String, String> = (|| match name {
         "read_file" => {
@@ -553,12 +716,45 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, cancel: &AtomicBool,
                     if !root.join("circuits").join(format!("{b}.py")).is_file() {
                         return Err(format!("circuits/{b}.py does not exist. Write it first."));
                     }
+                    if existing.iter().any(|e| e == b) {
+                        return Err(format!("{b} is another existing project. Only the current board ({board}) or a board you create in this conversation can be built here; ask the user to open {b} first."));
+                    }
                     b.to_string()
                 }
             };
-            run_uv(root, &step, &target, &args, cancel, child)
+            let mut all = vec![target];
+            all.extend(args);
+            run_uv(root, &format!("tools/{step}.py"), &all, cancel, child)
         }
         "board_info" => Ok(board_info(root, board)),
+        "find_parts" => {
+            let cmd = s("command");
+            if !["search", "symbols", "footprints", "pins", "lcsc", "import"].contains(&cmd.as_str()) {
+                return Err(format!("Unknown command {cmd}"));
+            }
+            let words: Vec<String> = s("query").split_whitespace().map(String::from).collect();
+            if words.is_empty() {
+                return Err("query is empty".into());
+            }
+            if let Some(bad) = words.iter().find(|t| t.chars().any(|c| "\"'`|&<>^%$;".contains(c) || c.is_control())) {
+                return Err(format!("Word not allowed: {bad}"));
+            }
+            let mut all = vec![cmd];
+            all.extend(words);
+            run_uv(root, "tools/parts.py", &all, cancel, child)
+        }
+        "check_footprint" => {
+            let fp = s("footprint").trim().to_string();
+            if !fp.contains(':') || !fp.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:+,()".contains(c)) {
+                return Err("Give the footprint as Lib:Name".into());
+            }
+            run_uv(root, "tools/footprint.py", &["check".into(), fp], cancel, child)
+        }
+        "web_search" => crate::web::search(&s("query"), 8),
+        "fetch_url" => {
+            let off = a.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            crate::web::fetch(&s("url"), off, 10000)
+        }
         other => Err(format!("Unknown tool {other}")),
     })();
     match r {
@@ -588,12 +784,11 @@ fn walk(dir: &Path, f: &mut dyn FnMut(&Path) -> bool) -> bool {
     true
 }
 
-fn run_uv(root: &Path, step: &str, board: &str, args: &[String], cancel: &AtomicBool, slot: &Arc<Mutex<Option<std::process::Child>>>) -> Result<String, String> {
+fn run_uv(root: &Path, script: &str, args: &[String], cancel: &AtomicBool, slot: &Arc<Mutex<Option<std::process::Child>>>) -> Result<String, String> {
     let mut cmd = Command::new("uv");
     cmd.current_dir(root)
         .arg("run")
-        .arg(format!("tools/{step}.py"))
-        .arg(board)
+        .arg(script)
         .args(args)
         .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
@@ -634,10 +829,21 @@ fn run_uv(root: &Path, step: &str, board: &str, args: &[String], cancel: &Atomic
     let mut text = t1.join().unwrap_or_default();
     let err = t2.join().unwrap_or_default();
     // SKiDL is chatty on stderr; keep only lines that matter
-    let err: Vec<&str> = err.lines().filter(|l| { let l = l.to_lowercase(); l.contains("error") || l.contains("warning") || l.contains("traceback") || l.starts_with("  file") }).collect();
-    if !err.is_empty() {
+    // on failure the reason is usually the last stderr lines (SystemExit messages); keep them whole
+    let err: String = if code != 0 {
+        tail(&err.lines().filter(|l| !l.contains("fp-lib-table file was not found")).collect::<Vec<_>>().join("\n"), 3000)
+    } else {
+        err.lines()
+            .filter(|l| {
+                let l = l.to_lowercase();
+                l.contains("error") || l.contains("warning") || l.contains("traceback") || l.starts_with("  file")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if !err.trim().is_empty() {
         text.push_str("\n[stderr]\n");
-        text.push_str(&err.join("\n"));
+        text.push_str(&err);
     }
     let tail = tail(&text, 8000);
     if code == 0 { Ok(tail) } else { Err(format!("exit code {code}\n{tail}")) }

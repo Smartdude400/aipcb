@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+- **Board shapes.** `BOARD` takes rounded corners (`corner_radius`), circles (`shape: "circle"`, `diameter`), any
+  polygon (`points`), mounting holes (`holes`), cutouts and the board thickness. The outline is redrawn only when
+  `BOARD` changes, so outlines you draw yourself in KiCad stay as they are.
+- **Silkscreen and labels from the circuit file.** `SILKSCREEN` draws text, lines, rectangles, circles and polygons
+  (filled or not) on either side, for titles, version numbers, logos and pin labels. `LABELS` sets the size of the
+  reference designators and hides the ones you list (`"C*"`). Studio shows both on the PCB view.
+- **Parts search:** `uv run tools/parts.py` finds KiCad symbols and footprints (stock and project libraries), lists a
+  symbol's pins, and looks up JLCPCB/LCSC stock and prices (basic parts first). `parts.py import C12345` brings an LCSC
+  part's symbol, footprint and 3D model into `libs/` (needs `uv add easyeda2kicad`).
+- **Custom footprints:** `uv run tools/footprint.py check Lib:Name` loads a footprint from `libs/footprints/`, lists its
+  pads, warns about problems (no courtyard, unnumbered pads, holes without a drill) and renders a preview.
+- **The AI can search the web.** Claude Code may use web search and fetch pages. OpenAI-compatible backends get
+  `web_search` and `fetch_url` tools (no API key needed), plus `find_parts` and `check_footprint`.
+- **Design rules and net classes from the circuit file.** `RULES` sets the default track width and clearance (now
+  0.2/0.15 mm, fine enough for the RP2040's 0.4 mm pins; it was 0.25/0.2 mm because KiCad's template project
+  overrode the board's rules). `NETCLASSES` gives named nets wider tracks, and the autorouter follows them.
+- **Copper pours for any net.** `POURS` makes ground planes or power areas, on one or both layers, with priorities
+  and stitching vias (`"stitch": 5`). Pours connect SMD pads solidly (no more "starved thermal" errors) and drop
+  islands.
+- **Mounting holes are real drill holes** (non-plated, in the drill file), not circles in the outline.
+- **Fab files from the board's corner.** Gerbers, drill files and the placement file now use the board's
+  bottom-left corner as origin, so placement coordinates are positive and line up with the Gerbers.
+- **Undo for AI changes.** Studio saves the circuit and board before every AI request. **↶ Undo** in the Copilot
+  header (or Ctrl+K) puts them back and rebuilds; press it again to redo.
+- The parts search retries when the free JLCPCB search service is briefly down, and every tool answers `--help`.
+- When an AI request fails before it starts (no server, bad key), the chat now says why.
+- **Chat compaction.** With local and cloud models, long conversations are trimmed and then summarized once they pass a
+  token limit (24k by default; change it in Settings → AI, 0 turns it off). The Copilot footer shows how full the
+  context is, with a **Compact** button (also in Ctrl+K). Claude Code compacts on its own.
+
 ## 0.1.1 (2026-12-06)
 
 - **Fixed: the Copilot kept "Writing…" after the answer was done** with OpenAI-compatible backends (local models

@@ -23,8 +23,8 @@ def fmt_item(it):
 
 
 def main():
-    if len(sys.argv) < 2:
-        raise SystemExit("usage: uv run tools/check.py <board> [--strict]")
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        raise SystemExit(__doc__)
     name, strict = sys.argv[1], "--strict" in sys.argv
     p = board_paths(name)
     if not p["pcb"].exists():

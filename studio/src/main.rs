@@ -9,6 +9,7 @@ mod oai_agent;
 mod providers;
 mod theme;
 mod viewer3d;
+mod web;
 
 use std::path::PathBuf;
 

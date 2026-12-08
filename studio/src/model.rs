@@ -12,6 +12,9 @@ pub struct View {
     pub name: String,
     pub bbox: [f32; 4],
     pub outline: Vec<Vec<P>>,
+    /// Holes and cutouts per outline (same order as `outline`).
+    #[serde(default)]
+    pub holes: Vec<Vec<Vec<P>>>,
     pub footprints: Vec<Footprint>,
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
@@ -87,6 +90,8 @@ pub struct Graphic {
     pub layer: String,
     pub w: f32,
     pub pts: Vec<P>,
+    #[serde(default)]
+    pub fill: bool,
 }
 
 // ---------------------------------------------------------------- DRC report (kicad-cli json)
@@ -405,4 +410,127 @@ pub fn duplicate_project(root: &Path, from: &str, to: &str) -> Result<(), String
         std::fs::copy(&src.pcb, &dst.pcb).map_err(|e| format!("Copying the board failed: {e}"))?;
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------------------------ AI undo history
+
+/// A copy of a board's source files (circuit, board, project) taken before an AI run, in
+/// build/<board>/history/<millis>/. Restoring swaps it with the current files, so pressing Undo again redoes.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub dir: PathBuf,
+    pub label: String,
+}
+
+const SNAP_FILES: [&str; 3] = ["circuit.py", "board.kicad_pcb", "board.kicad_pro"];
+const SNAP_KEEP: usize = 20;
+
+fn snap_targets(root: &Path, board: &str) -> [PathBuf; 3] {
+    let f = BoardFiles::new(root, board);
+    [f.circuit, f.pcb, f.pro]
+}
+
+fn history_dir(root: &Path, board: &str) -> PathBuf {
+    root.join("build").join(board).join("history")
+}
+
+/// Save the board's files before the AI changes them. None when the board has no files yet.
+pub fn snapshot(root: &Path, board: &str, label: &str) -> Option<PathBuf> {
+    let targets = snap_targets(root, board);
+    if !targets[0].exists() {
+        return None;
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let dir = history_dir(root, board).join(ms.to_string());
+    std::fs::create_dir_all(&dir).ok()?;
+    for (src, name) in targets.iter().zip(SNAP_FILES) {
+        if src.exists() {
+            std::fs::copy(src, dir.join(name)).ok()?;
+        }
+    }
+    std::fs::write(dir.join("label.txt"), label).ok()?;
+    let all = snapshots(root, board);
+    for old in all.iter().skip(SNAP_KEEP) {
+        let _ = std::fs::remove_dir_all(&old.dir);
+    }
+    Some(dir)
+}
+
+/// Newest first.
+pub fn snapshots(root: &Path, board: &str) -> Vec<Snapshot> {
+    let mut v: Vec<(u128, Snapshot)> = std::fs::read_dir(history_dir(root, board))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let ms: u128 = e.file_name().to_string_lossy().parse().ok()?;
+            let label = std::fs::read_to_string(e.path().join("label.txt")).unwrap_or_default();
+            Some((ms, Snapshot { dir: e.path(), label }))
+        })
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// Did the board's files change since the snapshot?
+pub fn snapshot_differs(root: &Path, board: &str, dir: &Path) -> bool {
+    snap_targets(root, board).iter().zip(SNAP_FILES).any(|(cur, name)| std::fs::read(cur).ok() != std::fs::read(dir.join(name)).ok())
+}
+
+/// Put the snapshot's files back and keep the current ones in their place (Undo twice = Redo).
+pub fn restore_snapshot(root: &Path, board: &str, snap: &Snapshot) -> Result<String, String> {
+    let targets = snap_targets(root, board);
+    let current: Vec<Option<Vec<u8>>> = targets.iter().map(|t| std::fs::read(t).ok()).collect();
+    for (t, name) in targets.iter().zip(SNAP_FILES) {
+        match std::fs::read(snap.dir.join(name)) {
+            Ok(bytes) => std::fs::write(t, bytes).map_err(|e| format!("{}: {e}", t.display()))?,
+            Err(_) => {
+                let _ = std::fs::remove_file(t); // the file didn't exist before the AI run
+            }
+        }
+    }
+    for (cur, name) in current.into_iter().zip(SNAP_FILES) {
+        match cur {
+            Some(bytes) => std::fs::write(snap.dir.join(name), bytes).map_err(|e| e.to_string())?,
+            None => {
+                let _ = std::fs::remove_file(snap.dir.join(name));
+            }
+        }
+    }
+    let label = match snap.label.strip_prefix("Redo: ") {
+        Some(l) => l.to_string(),
+        None => format!("Redo: {}", snap.label),
+    };
+    std::fs::write(snap.dir.join("label.txt"), &label).map_err(|e| e.to_string())?;
+    Ok(label)
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_restore_and_redo() {
+        let root = std::env::temp_dir().join(format!("aipcb_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let f = BoardFiles::new(&root, "b");
+        std::fs::create_dir_all(f.circuit.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(f.pcb.parent().unwrap()).unwrap();
+        std::fs::write(&f.circuit, "v1").unwrap();
+        std::fs::write(&f.pcb, "pcb1").unwrap();
+        let dir = snapshot(&root, "b", "make it blue").unwrap();
+        assert!(!snapshot_differs(&root, "b", &dir));
+        std::fs::write(&f.circuit, "v2").unwrap();
+        std::fs::write(&f.pro, "pro2").unwrap(); // a file the AI created
+        assert!(snapshot_differs(&root, "b", &dir));
+        let s = snapshots(&root, "b").remove(0);
+        assert_eq!(restore_snapshot(&root, "b", &s).unwrap(), "Redo: make it blue");
+        assert_eq!(std::fs::read_to_string(&f.circuit).unwrap(), "v1");
+        assert!(!f.pro.exists());
+        let s = snapshots(&root, "b").remove(0);
+        assert_eq!(restore_snapshot(&root, "b", &s).unwrap(), "make it blue");
+        assert_eq!(std::fs::read_to_string(&f.circuit).unwrap(), "v2");
+        assert_eq!(std::fs::read_to_string(&f.pro).unwrap(), "pro2");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

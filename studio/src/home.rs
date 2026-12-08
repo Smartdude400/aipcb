@@ -363,7 +363,10 @@ impl Studio {
         if self.projects.is_empty() {
             empty_state(ui, "No projects yet. Describe a board above, or press New project.");
         } else {
-            let list: Vec<ProjectInfo> = self.projects.iter().take(6).cloned().collect();
+            // one row of recent projects; the rest are a click away
+            let gap = 14.0;
+            let cols = (((ui.available_width() + gap) / (270.0 + gap)).floor() as usize).clamp(1, 4);
+            let list: Vec<ProjectInfo> = self.projects.iter().take(cols.max(2)).cloned().collect();
             self.project_grid(ui, &list, acts);
         }
     }
@@ -564,7 +567,7 @@ impl Studio {
         let mut starts: Vec<(String, String, String, Act)> =
             vec![("＋".into(), "Blank board".into(), "An empty outline, ready for parts".into(), Act::NewDialog(Start::Blank))];
         for p in &self.projects {
-            let sub = if p.title.is_empty() { format!("{} parts", p.parts) } else { p.title.clone() };
+            let sub = if p.title.is_empty() { plural(p.parts, "part") } else { p.title.clone() };
             starts.push(("⎘".into(), format!("Copy of {}", p.name), sub, Act::Duplicate(p.name.clone())));
         }
         for row in starts.chunks(4) {
@@ -625,6 +628,21 @@ impl Studio {
             });
             let (c, s) = self.backend_ok();
             ui.label(RichText::new(format!("{}: {s}", self.backend_label())).size(12.5).color(c));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Compact chat after").color(theme::TEXT_DIM));
+                let mut k = (self.cfg.compact_tokens / 1000) as u32;
+                let r = ui.add(egui::DragValue::new(&mut k).range(0..=1000).suffix("k tokens").speed(1.0));
+                if r.changed() {
+                    self.cfg.compact_tokens = k as usize * 1000;
+                    self.cfg.save();
+                }
+                ui.label(
+                    RichText::new("Local and cloud models: older messages are summarized past this size (0 = never). Claude Code compacts by itself.")
+                        .size(12.0)
+                        .color(theme::TEXT_FAINT),
+                );
+            });
         });
 
         // ---- Tools
@@ -1138,6 +1156,10 @@ fn empty_state(ui: &mut egui::Ui, text: &str) {
         });
 }
 
+pub(super) fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
 fn settings_card(ui: &mut egui::Ui, title: &str, sub: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(theme::PANEL)
@@ -1207,7 +1229,7 @@ fn project_card(ui: &mut egui::Ui, w: f32, p: &ProjectInfo, thumb: Option<&(View
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let mut meta = vec![format!("{} parts", p.parts)];
+                    let mut meta = vec![plural(p.parts, "part")];
                     if let Some((bw, bh)) = p.size {
                         meta.push(format!("{bw:.0}×{bh:.0} mm"));
                     }

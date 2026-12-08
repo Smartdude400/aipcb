@@ -277,11 +277,26 @@ impl Studio {
                             self.oai_history.clear();
                             self.ai_focus.clear();
                         }
+                        let snap = self.last_snapshot();
+                        let idle = self.agent.is_none() && !self.jobs.iter().any(|j| !j.silent);
+                        let redo = snap.as_ref().is_some_and(|s| s.label.starts_with("Redo: "));
+                        let can = idle && snap.is_some();
+                        let label = if redo { "↷ Redo" } else { "↶ Undo" };
+                        let b = egui::Button::new(RichText::new(label).color(if can { theme::TEXT_DIM } else { theme::TEXT_FAINT })).frame(false);
+                        let hover = match &snap {
+                            Some(s) if redo => format!("Redo the AI change “{}”", s.label.trim_start_matches("Redo: ")),
+                            Some(s) => format!("Undo the AI change “{}”: restores the circuit and board files and rebuilds", s.label),
+                            None => String::new(),
+                        };
+                        if ui.add_enabled(can, b).on_hover_text(hover).on_disabled_hover_text(if snap.is_none() { "Nothing to undo: the AI hasn't changed this board yet" } else { "Wait for the AI or the running job to finish" }).clicked() {
+                            self.undo_ai();
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (dot, what) = self.backend_ok();
                             let b = egui::Button::new(RichText::new("Connections").size(12.5).color(theme::TEXT_DIM)).frame(false);
                             let r = ui.add(b).on_hover_text(format!("AI backends ({what})"));
-                            ui.painter().circle_filled(egui::pos2(r.rect.left() - 4.0, r.rect.center().y), 3.5, dot);
+                            ui.add_space(8.0); // room for the status dot
+                            ui.painter().circle_filled(egui::pos2(r.rect.left() - 6.0, r.rect.center().y), 3.5, dot);
                             if r.clicked() {
                                 self.show_connections = true;
                                 self.conn_sel = self.cfg.active.clone();
@@ -647,9 +662,41 @@ impl Studio {
             self.input.pop();
         }
         ui.add_space(4.0);
+        let mut compact = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Enter to send · Shift+Enter new line").size(11.0).color(theme::TEXT_FAINT));
+            // the meter needs ~120 px; drop the second hint when the panel is narrow
+            let hint = if ui.available_width() > 300.0 { "Enter to send · Shift+Enter new line" } else { "Enter to send" };
+            ui.label(RichText::new(hint).size(11.0).color(theme::TEXT_FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let small = |t: &str| RichText::new(t).size(11.0);
+                if self.cfg.active == "claude-code" {
+                    let b = egui::Button::new(small("Compact")).frame(false);
+                    ui.add_enabled(false, b).on_disabled_hover_text("Claude Code compacts long conversations by itself");
+                    ui.label(small("context: auto").color(theme::TEXT_FAINT)).on_hover_text("Claude Code manages its own context");
+                } else {
+                    let used = self.context_tokens();
+                    let limit = self.cfg.compact_tokens;
+                    let can = !running && !self.oai_history.is_empty();
+                    let b = egui::Button::new(small("Compact").color(if can { theme::ACCENT } else { theme::TEXT_FAINT })).frame(false);
+                    compact = ui
+                        .add_enabled(can, b)
+                        .on_hover_text("Summarize the older part of this conversation to free up context")
+                        .on_disabled_hover_text("Nothing to compact yet, or the AI is busy")
+                        .clicked();
+                    let frac = if limit > 0 { used as f32 / limit as f32 } else { 0.0 };
+                    let c = if frac > 0.9 { theme::WARN } else { theme::TEXT_FAINT };
+                    let txt = if limit > 0 { format!("{:.1}k / {}k", used as f32 / 1000.0, limit / 1000) } else { format!("{:.1}k", used as f32 / 1000.0) };
+                    ui.label(small(&txt).color(c)).on_hover_text(if limit > 0 {
+                        format!("About {used} tokens of chat history. Older messages are summarized past {limit} (Settings → AI).")
+                    } else {
+                        "Automatic compaction is off (Settings → AI).".to_string()
+                    });
+                }
+            });
         });
+        if compact {
+            self.compact_now();
+        }
     }
 
     // ================================================================== right panel

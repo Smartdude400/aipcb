@@ -78,6 +78,8 @@ def export(board, name, out_path):
     ol = pcbnew.SHAPE_POLY_SET()
     board.GetBoardPolygonOutlines(ol, True)
     outline = poly_set(ol)
+    # holes and cutouts inside each outline, so the app can leave them open
+    holes = [[chain_pts(ol.Hole(i, j)) for j in range(ol.HoleCount(i))] for i in range(ol.OutlineCount())]
     # bbox of the outline shape (not the edge-cuts drawing, which adds half the line width)
     bbox = ol.BBox() if ol.OutlineCount() else board.GetBoardEdgesBoundingBox()
 
@@ -167,12 +169,19 @@ def export(board, name, out_path):
 
     board_graphics = []
     for d in board.GetDrawings():
-        if d.GetClass() != "PCB_SHAPE":
-            continue
         ln = layer_name(d.GetLayer())
-        if "Silkscreen" in ln:
+        if not any(k in ln for k in ("Silkscreen", ".Cu", "Mask")):
+            continue
+        if d.GetClass() == "PCB_SHAPE":
+            filled = (d.IsSolidFill() if hasattr(d, "IsSolidFill") else d.IsFilled()) and d.GetShape() in (pcbnew.SHAPE_T_POLY, pcbnew.SHAPE_T_CIRCLE, pcbnew.SHAPE_T_RECT)
             for line in shape_lines(d):
-                board_graphics.append({"layer": ln, "w": round(d.GetWidth() * TO_MM, 3), "pts": line})
+                board_graphics.append({"layer": ln, "w": round(d.GetWidth() * TO_MM, 3), "pts": line, "fill": filled})
+        elif d.GetClass() in ("PCB_TEXT", "PCB_TEXTBOX"):
+            ps = pcbnew.SHAPE_POLY_SET()
+            d.TransformTextToPolySet(ps, 0, pcbnew.FromMM(0.005), pcbnew.ERROR_INSIDE)
+            ps.Fracture()
+            for o in poly_set(ps):
+                board_graphics.append({"layer": ln, "w": 0, "pts": o, "fill": True})
 
     nets = sorted({n for n in (board.GetNetInfo().GetNetItem(i).GetNetname()
                                for i in range(1, board.GetNetCount())) if n})
@@ -181,6 +190,7 @@ def export(board, name, out_path):
         "bbox": [round(bbox.GetLeft() * TO_MM, 4), round(bbox.GetTop() * TO_MM, 4),
                  round(bbox.GetRight() * TO_MM, 4), round(bbox.GetBottom() * TO_MM, 4)],
         "outline": outline,
+        "holes": holes,
         "footprints": sorted(footprints, key=lambda f: f["ref"]),
         "tracks": tracks,
         "vias": vias,
