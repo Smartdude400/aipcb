@@ -4,8 +4,18 @@ Circuits are written in Python with SKiDL. Boards live in KiCad 10. All checking
 scripted with `kicad-cli`.
 
 ## Layout
-- `circuits/<board>.py`: SKiDL circuit (source of truth for parts and connections). Optional `BOARD` (outline
-  size in mm) and `PLACEMENT` (ref -> [x, y, rot, side], mm from the board's top-left corner).
+- `circuits/<board>.py`: SKiDL circuit (source of truth for parts and connections). Optional `BOARD` (outline: size,
+  `corner_radius`, circle/polygon `shape`, `holes`, `cutouts`, `thickness`), `SILKSCREEN` (text/line/rect/circle/poly
+  on either side), `LABELS` (reference designator size, `hide` globs), `RULES` (default net class track/clearance/
+  via, board minimums), `NETCLASSES` (per-net track widths, glob patterns), `POURS` (copper zones for any net, area,
+  priority, pad connection, `stitch` via pitch) and `PLACEMENT` (ref -> [x, y, rot, side], mm from the board's
+  top-left corner). The keys are documented in `tools/build.py`. `kicad_sync.py` draws outline and
+  silkscreen as groups `aipcb-outline:<hash>` / `aipcb-silkscreen:<hash>` and redraws them only when the spec changes;
+  an outline without that group was drawn by the user and is left alone. RULES/NETCLASSES are written into the
+  `.kicad_pro` (KiCad 10 keeps design rules and net classes there; the board file doesn't hold them). Without
+  NETCLASSES, classes made in KiCad are kept. POURS are zones named `aipcb:<net>:<layer>:<hash>`; hand-made zones are
+  left alone. BOARD holes are footprints `MH<n>` with field `aipcb=hole` (NPTH, excluded from BOM/CPL). The sync sets
+  the drill/place origin to the outline's bottom-left; fab.py exports Gerbers, drills and CPL from it.
 - `boards/<board>/<board>.kicad_pcb`: the board (source of truth for placement, routing, zones, outline).
   Commit it. The user opens `<board>.kicad_pro` in KiCad.
 - `libs/footprints/<Lib>.pretty`, `libs/symbols/*.kicad_sym`: project-specific parts. They override stock libs.
@@ -26,11 +36,17 @@ uv run tools/check.py <board> [--strict]  # KiCad DRC, compact summary, full rep
 uv run tools/autoroute.py <board> [--clean] [--pour GND] [--passes N]  # Freerouting, then DRC
 uv run tools/render.py <board> [--hq]     # build/<board>/render/{top,bottom,iso}.png + layout SVGs
 uv run tools/fab.py <board>               # gerbers+drill zip, JLCPCB bom.csv/cpl.csv (refuses unless DRC strict passes)
+uv run tools/parts.py search|symbols|footprints <words>  # KiCad library search (stock + libs/), cached in build/_index
+uv run tools/parts.py pins <Lib:Symbol>   # pin numbers/names/types (derived symbols use the parent's pins)
+uv run tools/parts.py lcsc <words>        # JLCPCB stock/price via jlcsearch.tscircuit.com; import <C123> needs easyeda2kicad
+uv run tools/footprint.py check <Lib:Name>  # load a footprint, list pads, warn, preview in build/_footprints
 ```
 Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII characters).
 
 ## Workflow
-1. Write or modify `circuits/<board>.py`. Use stock KiCad symbol and footprint names (`Lib:Name`). Add
+1. Write or modify `circuits/<board>.py`. Find parts with `parts.py` (and the web for datasheets and LCSC numbers).
+   If no stock footprint fits, write one in `libs/footprints/<Lib>.pretty` and run `footprint.py check`. Use stock
+   KiCad symbol and footprint names (`Lib:Name`) where they exist. Add
    `lcsc="C…"` to parts for assembly. Give power nets `net.drive = POWER` when they come from a connector.
 2. `build.py` must report ERC 0 errors. Fix the warnings or explain why each is acceptable.
 3. Placement: write `PLACEMENT`, run `build.py --place`, then `render.py` and **look at top.png** before going on.
@@ -48,9 +64,11 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   re-exports view.json when the .kicad_pcb is newer, e.g. after a GUI edit.
 - The AI runs as `claude -p --output-format stream-json`. The prompt is sent on stdin and starts with an
   `[aipcb context]` block (board, selection, DRC/ERC). In Studio, refer to parts by reference so they become links.
-- AI backends: Claude Code (`agent.rs`) or any OpenAI-compatible endpoint (`oai_agent.rs`: SSE streaming, a
-  function-calling loop with read/edit/write/list/search/run_pipeline/board_info, writes limited to circuits/,
-  libs/ and boards/). `providers.rs` holds the presets, port discovery and auto-configuration. The config lives in
+- AI backends: Claude Code (`agent.rs`, allowed tools include WebSearch/WebFetch) or any OpenAI-compatible endpoint
+  (`oai_agent.rs`: SSE streaming, a function-calling loop with read/edit/write/list/search/run_pipeline/board_info/
+  find_parts/check_footprint/web_search/fetch_url, writes limited to circuits/, libs/ and boards/). `web.rs` does the
+  search (DuckDuckGo HTML) and page-to-text. History is compacted past `compact_tokens` (config, default 24k,
+  estimated as chars/4): old tool outputs are shortened first, then older turns are summarized by a non-streamed call. `providers.rs` holds the presets, port discovery and auto-configuration. The config lives in
   `%APPDATA%\aipcb-studio\config.json` (`AIPCB_CONFIG` overrides it).
 - App icon: `studio/assets/icon.ico` (embedded by `build.rs` with winresource; the build still works without the
   Windows SDK, just without the icon) and `icon.png` (window icon).
@@ -74,13 +92,20 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   `AIPCB_CONFIG=<json>`, `AIPCB_STREAM_LOG=<file>` (log every line an OpenAI-compatible server streams), `AIPCB_ENDPOINT=ollama` (select and auto-configure at startup;
   `AIPCB_ASK` then waits for it), `AIPCB_CONNECT=1`, `AIPCB_PALETTE=<query>`, `AIPCB_EXPLODE=1`, and: `AIPCB_SCREENSHOT=<png>` saves the window and quits; `AIPCB_SELECT=U1,C2`, `AIPCB_NET`,
   `AIPCB_TAB=schematic|code|3d`, `AIPCB_RIGHT=objects|nets|checks`, `AIPCB_RUN=check`, `AIPCB_ASK=...`,
-  `AIPCB_DEMO_CHAT=1`, `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts). Use these
+  `AIPCB_DEMO_CHAT=1`, `AIPCB_UNDO=1`, `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts). Use these
   to check UI changes visually. Screen control can't attach to the dev build.
 - egui 0.38 API notes: `App::ui(&mut self, ui, frame)`; `egui::Panel::left/right/top/bottom(..).show(ui, ..)`;
   `Frame::new()`; integer `Margin`/`CornerRadius`; `ctx.style_mut_of(Theme::Dark, ..)`. Load local images
   through `ImageSource::Bytes`: the `file://` loader breaks on Windows drive paths.
 
 ## Rules learned
+- Pours connect SMD pads solidly and through-hole pads with thermal reliefs (`ZONE_CONNECTION_THT_THERMAL`): thermal
+  spokes on small SMD pads gave "starved thermal" DRC errors. Islands are removed. `stitch` places vias on a grid and
+  one in every pour piece the grid missed, so top and bottom pours join.
+- SKiDL's no-connect net is `builtins.NC` (`from skidl import NC` fails).
+- Studio keeps undo snapshots of the circuit, board and project before each AI request in
+  `build/<board>/history/<ms>/` (last 20; dropped when the run changed nothing). Undo swaps them back, so a second
+  Undo is Redo. Test hook `AIPCB_UNDO=1`.
 - In `kicad_route.py`, delete tracks with `board.Delete()`, not `board.Remove()`: Remove leaves the board
   inconsistent and the next `Zones()` call segfaults.
 - Board coordinates (PLACEMENT, view.json bbox) are relative to the outline *shape*'s bounding box. The edge-cuts

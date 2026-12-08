@@ -212,6 +212,8 @@ enum Act {
     View3d(Preset),
     Connections,
     NewChat,
+    Compact,
+    UndoAi,
     Select(String),
     Net(String),
     Backend(String),
@@ -326,7 +328,7 @@ impl Studio {
             for f in &self.discovered {
                 if !self.cfg.endpoints.iter().any(|e| e.id == f.id) {
                     let name = providers::preset(&f.id).map(|p| p.name).unwrap_or("?");
-                    if ui.selectable_label(false, RichText::new(format!("{name} · found, {} models", f.models.len())).color(theme::ACCENT)).clicked() {
+                    if ui.selectable_label(false, RichText::new(format!("{name} · found, {}", super::home::plural(f.models.len(), "model"))).color(theme::ACCENT)).clicked() {
                         choose = Some(f.id.clone());
                     }
                 }
@@ -415,7 +417,7 @@ impl Studio {
         }
         for f in self.discovered.clone() {
             let name = providers::preset(&f.id).map(|p| p.name).unwrap_or("?");
-            let sub = format!("{} models · {} ms · {}", f.models.len(), f.latency_ms, f.base_url.trim_start_matches("http://"));
+            let sub = format!("{} · {} ms · {}", super::home::plural(f.models.len(), "model"), f.latency_ms, f.base_url.trim_start_matches("http://"));
             if conn_row(ui, sel == f.id, active == f.id, theme::ACCENT, name, &sub) {
                 click = Some(f.id.clone());
             }
@@ -654,8 +656,17 @@ impl Studio {
             ("AI connections…".into(), "⚡", Act::Connections),
             ("Scan for local AI servers".into(), "⟳", Act::Scan),
             ("New chat".into(), "＋", Act::NewChat),
+            ("Open the projects page".into(), "▦", Act::Home(super::home::Page::Projects)),
+            ("Open the project folder".into(), "📁", Act::Folder),
             ("AI: use Claude Code".into(), "✨", Act::Backend("claude-code".into())),
         ];
+        if let Some(s) = self.last_snapshot() {
+            let what = if s.label.starts_with("Redo: ") { "Redo" } else { "Undo" };
+            cmds.push((format!("{what} the last AI change ({})", s.label.trim_start_matches("Redo: ")), "↶", Act::UndoAi));
+        }
+        if self.agent.is_none() && self.cfg.active != "claude-code" && !self.oai_history.is_empty() {
+            cmds.push(("Compact the chat (summarize older messages)".into(), "⇊", Act::Compact));
+        }
         for e in &self.cfg.endpoints {
             let m = if e.model.is_empty() { String::new() } else { format!(" · {}", e.model) };
             cmds.push((format!("AI: use {}{m}", e.name), "✨", Act::Backend(e.id.clone())));
@@ -783,6 +794,8 @@ impl Studio {
                     self.discovered.clear();
                     self.discover_rx = Some(providers::discover(self.ctx.clone()));
                 }
+                Some(Act::Compact) => self.compact_now(),
+                Some(Act::UndoAi) => self.undo_ai(),
                 Some(Act::NewChat) => {
                     self.chat.clear();
                     self.session = None;

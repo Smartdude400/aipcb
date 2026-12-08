@@ -7,6 +7,8 @@ Outputs build/<board>/fab/:
   gerbers/ + drill files, <board>-gerbers.zip   upload to the PCB fab
   bom.csv           Comment, Designator, Footprint, LCSC  (JLCPCB assembly format)
   cpl.csv           Designator, Mid X, Mid Y, Layer, Rotation
+Coordinates in all files are mm from the board's bottom-left corner (the drill/place origin the sync sets), so the
+Gerbers, drill files and CPL line up and are positive.
 """
 
 import csv
@@ -21,8 +23,8 @@ from common import KICAD_CLI, ROOT, board_paths, run  # noqa: E402
 
 
 def main():
-    if len(sys.argv) < 2:
-        raise SystemExit("usage: uv run tools/fab.py <board>")
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        raise SystemExit(__doc__)
     name = sys.argv[1]
     p = board_paths(name)
 
@@ -38,14 +40,15 @@ def main():
     gerb.mkdir(parents=True)
 
     layers = "F.Cu,B.Cu,F.Paste,B.Paste,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts"
-    run([KICAD_CLI, "pcb", "export", "gerbers", "--no-protel-ext", "--layers", layers, "-o", gerb, p["pcb"]])
-    run([KICAD_CLI, "pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th",
+    run([KICAD_CLI, "pcb", "export", "gerbers", "--no-protel-ext", "--use-drill-file-origin", "--layers", layers,
+         "-o", gerb, p["pcb"]])
+    run([KICAD_CLI, "pcb", "export", "drill", "--format", "excellon", "--excellon-separate-th", "--drill-origin", "plot",
          "-o", gerb, p["pcb"]])
     shutil.make_archive(str(out / f"{name}-gerbers"), "zip", gerb)
 
     pos_csv = out / "pos_raw.csv"
     run([KICAD_CLI, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
-         "--exclude-dnp", "-o", pos_csv, p["pcb"]])
+         "--exclude-dnp", "--use-drill-file-origin", "-o", pos_csv, p["pcb"]])
     with pos_csv.open(encoding="utf-8") as f, (out / "cpl.csv").open("w", newline="", encoding="utf-8") as g:
         w = csv.writer(g)
         w.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])

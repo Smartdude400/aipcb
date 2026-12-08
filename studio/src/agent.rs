@@ -23,6 +23,10 @@ pub enum AgentEvent {
     Stderr(String),
     /// Conversation so far (OpenAI-compatible backends keep history in the app).
     History(Vec<Value>),
+    /// Shown in the activity line while running (e.g. "Compacting the conversation…").
+    Status(String),
+    /// A note for the chat (e.g. "Conversation compacted: 31k -> 7k tokens").
+    Note(String),
     Exited(Option<i32>),
 }
 
@@ -83,7 +87,14 @@ with an [aipcb context] block describing the board and the user's current select
 To start a NEW board (when the user asks for a new or separate design), pick a short lowercase name (a-z, 0-9, _; \
 not an existing board), write circuits/<name>.py as a SKiDL circuit with BOARD and PLACEMENT like the other \
 circuits, then run uv run tools/build.py <name> --place. The app opens the new board by itself once it is built. \
-A board you were asked to design from a description starts as an empty circuit file: fill it in.";
+A board you were asked to design from a description starts as an empty circuit file: fill it in. You can do much more than wire parts: PARTS: find symbols, footprints and pinouts with uv run tools/parts.py search|symbols|footprints|pins <words or Lib:Symbol>, and JLCPCB stock with parts.py lcsc <words> (prefer basic parts). parts.py import C12345 brings an LCSC part's symbol, footprint and 3D model into libs/. Search the web whenever you need a datasheet, pinout, LCSC number, reference circuit or package drawing; check pinouts against the datasheet. CUSTOM FOOTPRINTS: write libs/footprints/<Lib>.pretty/<Name>.kicad_mod (KiCad s-expression, start from a similar stock footprint), use footprint=\"<Lib>:<Name>\", then run uv run tools/footprint.py check <Lib>:<Name>. Pad numbers must match the symbol's pin numbers. Custom symbols go in libs/symbols/<Lib>.kicad_sym. BOARD SHAPE: BOARD = {\"width\", \"height\", \"corner_radius\", \"shape\": \"rect\"|\"circle\" (\"diameter\")|\"polygon\" (\"points\"), \"holes\": [{\"at\": [x, y], \"d\": 3.2}], \"cutouts\": [...], \"thickness\"} in mm. SILKSCREEN = [{\"text\": \"MyBoard v1.0\", \"at\": [x, y], \"size\": 1.2, \"side\": \"bottom\"}, {\"rect\": [x1, y1, x2, y2]}, {\"line\": [[x, y], [x, y]]}, {\"circle\": [x, y, r], \"fill\": True}, {\"poly\": [[x, y], ...], \"fill\": True}] draws titles, logos, version and connector pin labels; LABELS = {\"size\": 0.8, \"hide\": [\"C*\"]} sets reference designator text. ROUTING: RULES = {\"track\": 0.2, \"clearance\": 0.15} sets the default net class (fine enough for 0.4 mm QFN \
+pitch); NETCLASSES = {\"Power\": {\"nets\": [\"VBUS\", \"V+\"], \"track\": 1.0, \"clearance\": 0.25}} gives power \
+nets wide tracks the autorouter follows; POURS = [{\"net\": \"GND\", \"layers\": [\"top\", \"bottom\"], \"stitch\": 5}, \
+{\"net\": \"V+\", \"layer\": \"top\", \"area\": [x1, y1, x2, y2], \"priority\": 1}] makes copper pours for any net \
+(stitch adds GND vias after routing). Size high-current paths with NETCLASSES or POURS instead of scripting tracks, \
+then autoroute (--clean to start over). BOARD holes are drilled mounting holes (MH1..). \
+The full keys are in the docstring of tools/build.py. The user can undo your last change with one button, but \
+still change only what was asked.";
 
 /// Locate a Claude Code executable that can run headless with the user's own login.
 pub fn find_claude() -> Option<PathBuf> {
@@ -144,7 +155,7 @@ pub fn start(
         .arg("-p")
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         .args(["--permission-mode", "acceptEdits"])
-        .args(["--allowedTools", "Bash(uv run *)", "Read", "Edit", "Write", "Glob", "Grep"])
+        .args(["--allowedTools", "Bash(uv run *)", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch"])
         .args(["--append-system-prompt", SYSTEM_PROMPT]);
     if let Some(id) = resume {
         cmd.args(["--resume", id]);
@@ -325,6 +336,14 @@ pub fn describe_tool(name: &str, input: &Value) -> (String, String) {
                 "Rendering"
             } else if cmd.contains("tools/fab.py") {
                 "Exporting fab files"
+            } else if cmd.contains("tools/parts.py lcsc") {
+                "Looking up LCSC parts"
+            } else if cmd.contains("tools/parts.py import") {
+                "Importing LCSC part"
+            } else if cmd.contains("tools/parts.py") {
+                "Finding parts"
+            } else if cmd.contains("tools/footprint.py") {
+                "Checking footprint"
             } else {
                 "Running command"
             };

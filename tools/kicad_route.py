@@ -3,15 +3,19 @@
 Called by tools/autoroute.py:  <kicad python> kicad_route.py <board> [--clean] [--pour NET[,NET]] [--passes N]
 
 Steps: optional rip-up -> optional copper pours -> export Specctra .dsn -> freerouting-cli -> import .ses
--> fill zones -> save. A copy of the board before routing is kept as build/<board>/pre_route.kicad_pcb.
+-> fill zones -> stitching vias for POURS with "stitch" -> fill -> save. A copy of the board before routing is kept
+as build/<board>/pre_route.kicad_pcb.
 """
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+import math
 
 import pcbnew
 
@@ -51,7 +55,8 @@ def add_pour(board, net_name, layers=(pcbnew.F_Cu, pcbnew.B_Cu)):
         z.SetLocalClearance(MM(0.25))
         z.SetThermalReliefGap(MM(0.3))
         z.SetThermalReliefSpokeWidth(MM(0.4))
-        z.SetPadConnection(pcbnew.ZONE_CONNECTION_THERMAL)
+        z.SetPadConnection(pcbnew.ZONE_CONNECTION_THT_THERMAL)  # solid on SMD pads: no starved thermals
+        z.SetIslandRemovalMode(pcbnew.ISLAND_REMOVAL_MODE_ALWAYS)
         z.SetAssignedPriority(0)
         o = z.Outline()
         o.NewOutline()
@@ -60,6 +65,73 @@ def add_pour(board, net_name, layers=(pcbnew.F_Cu, pcbnew.B_Cu)):
             o.Append(x, y)
         board.Add(z)
         added.append(board.GetLayerName(layer))
+    return added
+
+
+def stitch(board, net_name, pitch, via=0.6, drill=0.3):
+    """Vias on a grid wherever the net's filled pour covers the spot on both copper layers with room to spare.
+    Joins top and bottom pours and removes islands. Skips spots near existing vias of any net."""
+    zones = [z for z in board.Zones() if z.GetNetname() == net_name and z.IsFilled()]
+    top = [z.GetFilledPolysList(pcbnew.F_Cu) for z in zones if z.GetLayer() == pcbnew.F_Cu]
+    bot = [z.GetFilledPolysList(pcbnew.B_Cu) for z in zones if z.GetLayer() == pcbnew.B_Cu]
+    if not top or not bot:
+        return 0
+    net = board.FindNet(net_name)
+    r = MM(via / 2 + 0.15)  # the whole via plus a margin must sit in copper on both layers
+    ring = [(int(r * math.cos(a * math.pi / 4)), int(r * math.sin(a * math.pi / 4))) for a in range(8)]
+
+    def covered(polys, x, y):
+        return any(all(ps.Contains(pcbnew.VECTOR2I(x + dx, y + dy)) for dx, dy in ring + [(0, 0)]) for ps in polys)
+
+    existing = [v.GetPosition() for v in board.GetTracks() if v.GetClass() == "PCB_VIA"]
+    bb = board.GetBoardEdgesBoundingBox()
+    step, near = MM(pitch), MM(max(pitch * 0.6, 1.5))
+    added = 0
+    y = bb.GetTop() + step // 2
+    while y < bb.GetBottom():
+        x = bb.GetLeft() + step // 2
+        while x < bb.GetRight():
+            if covered(top, x, y) and covered(bot, x, y) and all(
+                    abs(p.x - x) > near or abs(p.y - y) > near for p in existing):
+                v = pcbnew.PCB_VIA(board)
+                v.SetPosition(pcbnew.VECTOR2I(x, y))
+                v.SetWidth(MM(via))
+                v.SetDrill(MM(drill))
+                v.SetNet(net)
+                board.Add(v)
+                existing.append(v.GetPosition())
+                added += 1
+            x += step
+        y += step
+
+    # pieces of pour the grid missed (cut off by tracks): give each one a via on a finer grid, so it joins the
+    # other layer instead of staying a separate island
+    for polys in top + bot:
+        for i in range(polys.OutlineCount()):
+            piece = pcbnew.SHAPE_POLY_SET()
+            piece.AddOutline(polys.Outline(i))
+            if any(piece.Contains(v) for v in existing):
+                continue
+            pb = piece.BBox()
+            fine = MM(0.5)
+            done = False
+            y = pb.GetTop() + fine
+            while y < pb.GetBottom() and not done:
+                x = pb.GetLeft() + fine
+                while x < pb.GetRight():
+                    if piece.Contains(pcbnew.VECTOR2I(x, y)) and covered(top, x, y) and covered(bot, x, y):
+                        v = pcbnew.PCB_VIA(board)
+                        v.SetPosition(pcbnew.VECTOR2I(x, y))
+                        v.SetWidth(MM(via))
+                        v.SetDrill(MM(drill))
+                        v.SetNet(net)
+                        board.Add(v)
+                        existing.append(v.GetPosition())
+                        added += 1
+                        done = True
+                        break
+                    x += fine
+                y += fine
     return added
 
 
@@ -109,6 +181,15 @@ def main():
     if not pcbnew.ImportSpecctraSES(board, str(ses)):
         raise SystemExit("SES import failed")
     fill_zones(board)
+    pours = []
+    if p["netlist_json"].exists():
+        pours = json.loads(p["netlist_json"].read_text(encoding="utf-8")).get("pours") or []
+    for spec in pours:
+        if spec.get("stitch"):
+            n = stitch(board, str(spec["net"]), float(spec["stitch"]))
+            print(f"stitch {spec['net']}: {n} vias every {spec['stitch']} mm")
+            if n:
+                fill_zones(board)
     board.BuildConnectivity()
     pcbnew.SaveBoard(str(p["pcb"]), board)
     export_board(a.board, board)  # refresh build/<board>/view.json for the Studio app

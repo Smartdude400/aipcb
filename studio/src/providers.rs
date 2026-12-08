@@ -100,11 +100,13 @@ pub struct Config {
     pub recent: Vec<String>,
     /// Show the Home screen at startup (otherwise reopen the last project).
     pub home_on_start: bool,
+    /// OpenAI-compatible backends: compact the chat history past this many tokens (estimated); 0 = never.
+    pub compact_tokens: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { active: "claude-code".into(), endpoints: Vec::new(), explode: 0.0, recent: Vec::new(), home_on_start: true }
+        Self { active: "claude-code".into(), endpoints: Vec::new(), explode: 0.0, recent: Vec::new(), home_on_start: true, compact_tokens: crate::oai_agent::DEFAULT_COMPACT }
     }
 }
 

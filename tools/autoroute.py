@@ -17,7 +17,7 @@ from common import KICAD_PY, ROOT, run  # noqa: E402
 
 
 def main():
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         raise SystemExit(__doc__)
     res = run([KICAD_PY, ROOT / "tools" / "kicad_route.py", *sys.argv[1:]], check=False)
     sys.stdout.write(res.stdout)

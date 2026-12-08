@@ -17,7 +17,7 @@ from common import KICAD_CLI, board_paths, run  # noqa: E402
 
 
 def main():
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         raise SystemExit("usage: uv run tools/render.py <board> [--hq]")
     name = sys.argv[1]
     p = board_paths(name)

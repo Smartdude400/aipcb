@@ -72,7 +72,11 @@ Example: `.\setup.cmd -KicadPath "D:\KiCad\10.0" -FreeroutingPath "D:\Tools\free
 - **Copilot (left):** ask the AI anything. Selected parts are attached as context (× removes one). While the AI
   works, its steps (files read or edited, builds, routing, checks) show live, then fold into one "Used N tools" line
   you can open. Parts mentioned in a reply become chips that select them. Suggested next prompts follow the last
-  reply. **■ Stop** replaces Send while it runs, and there is a second Stop on the canvas badge.
+  reply. **■ Stop** replaces Send while it runs, and there is a second Stop on the canvas badge. The AI can search the
+  web (datasheets, pinouts, LCSC numbers), search the parts libraries, write custom footprints and draw board shapes
+  and silkscreen. Under the input, the context meter shows how much chat history a local or cloud model is carrying;
+  past the limit in Settings → AI the older part is summarized, or press **Compact**. **↶ Undo** in the Copilot header
+  reverts the AI's last change to the circuit and board (press it again to redo).
 - **Code tab:** the circuit file `circuits/<board>.py` with syntax colouring, plus Open in editor, Ask AI to review
   and Build.
 - **AI backends:** Claude Code, or any OpenAI-compatible endpoint. Pick one from the menu under the Copilot input,
@@ -118,7 +122,25 @@ uv run tools/autoroute.py <board> --pour GND
 uv run tools/check.py <board>
 uv run tools/render.py <board>
 uv run tools/fab.py <board>
+uv run tools/parts.py search usb c receptacle   # KiCad symbols and footprints
+uv run tools/parts.py pins Regulator_Linear:AMS1117-3.3
+uv run tools/parts.py lcsc AMS1117-3.3          # JLCPCB stock and price
+uv run tools/footprint.py check MyParts:MyFootprint
 ```
+
+### Board shape, silkscreen and labels
+A circuit file can set the outline, holes and board graphics next to the parts (mm from the top-left corner):
+```python
+BOARD = {"width": 50, "height": 30, "corner_radius": 3, "holes": [{"at": [3.5, 3.5], "d": 3.2}]}
+# or {"shape": "circle", "diameter": 40}, or {"shape": "polygon", "points": [[0, 0], [40, 0], [20, 30]]}
+SILKSCREEN = [{"text": "MyBoard v1.0", "at": [25, 27], "size": 1.2}, {"rect": [1, 1, 49, 29]}]
+LABELS = {"size": 0.8, "hide": ["C*"]}
+RULES = {"track": 0.2, "clearance": 0.15}                      # default net class
+NETCLASSES = {"Power": {"nets": ["VBUS", "V+"], "track": 1.0}}  # wide tracks for these nets
+POURS = [{"net": "GND", "layers": ["top", "bottom"], "stitch": 5}]  # ground planes with stitching vias
+```
+All the keys are listed at the top of `tools/build.py`. Custom footprints go in
+`libs/footprints/<Lib>.pretty/<Name>.kicad_mod`; check them with `tools/footprint.py check`.
 
 ## Making a release
 Raise the version in `studio/Cargo.toml` and `pyproject.toml`, add a `## <version>` section to

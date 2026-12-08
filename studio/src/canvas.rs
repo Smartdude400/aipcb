@@ -21,12 +21,29 @@ impl Tess {
         let idx = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
         Self { pts: poly.to_vec(), idx: idx.into_iter().map(|i| i as u32).collect() }
     }
+
+    /// A polygon with holes (board cutouts): earcut leaves the holes open.
+    pub fn with_holes(poly: &[P], holes: &[Vec<P>]) -> Self {
+        if poly.len() < 3 {
+            return Self::default();
+        }
+        let mut pts: Vec<P> = poly.to_vec();
+        let mut starts = Vec::new();
+        for h in holes.iter().filter(|h| h.len() >= 3) {
+            starts.push(pts.len());
+            pts.extend_from_slice(h);
+        }
+        let flat: Vec<f64> = pts.iter().flat_map(|p| [p[0] as f64, p[1] as f64]).collect();
+        let idx = earcutr::earcut(&flat, &starts, 2).unwrap_or_default();
+        Self { pts, idx: idx.into_iter().map(|i| i as u32).collect() }
+    }
 }
 
 /// Geometry derived from a View once per load.
 #[derive(Default)]
 pub struct Cache {
     pub outline: Vec<Tess>,
+    pub silk_fill: Vec<(String, Tess)>, // filled board graphics (text, logos): layer, shape
     pub zones: Vec<(String, String, Vec<Tess>)>, // layer, net, polys
     pub pads: Vec<Vec<Tess>>,                  // per footprint, per pad
 }
@@ -34,7 +51,13 @@ pub struct Cache {
 impl Cache {
     pub fn build(v: &View) -> Self {
         Self {
-            outline: v.outline.iter().map(|o| Tess::new(o)).collect(),
+            outline: v
+                .outline
+                .iter()
+                .enumerate()
+                .map(|(i, o)| Tess::with_holes(o, v.holes.get(i).map(|h| h.as_slice()).unwrap_or(&[])))
+                .collect(),
+            silk_fill: v.graphics.iter().filter(|g| g.fill).map(|g| (g.layer.clone(), Tess::new(&g.pts))).collect(),
             zones: v
                 .zones
                 .iter()
@@ -414,13 +437,30 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
                 polyline(&painter, cam, rect, &g.pts, Stroke::new((g.w * cam.scale).clamp(0.6, 3.0), c));
             }
         }
-        for g in &v.graphics {
-            polyline(&painter, cam, rect, &g.pts, Stroke::new((g.w * cam.scale).clamp(0.6, 3.0), with_alpha(theme::SILK, 200)));
+        let board_color = |layer: &str| -> Option<Color32> {
+            let back = layer.starts_with('B');
+            if (back && !st.layers.bottom) || (!back && !st.layers.top) {
+                return None;
+            }
+            let base = if layer.contains(".Cu") { if back { theme::CU_BOT } else { theme::CU_TOP } } else { theme::SILK };
+            Some(with_alpha(base, if back { 90 } else { 210 }))
+        };
+        let mut fill = Mesh::default();
+        for (layer, t) in &st.cache.silk_fill {
+            if let Some(c) = board_color(layer) {
+                add_tess(&mut fill, t, cam, rect, c);
+            }
+        }
+        painter.add(Shape::mesh(fill));
+        for g in v.graphics.iter().filter(|g| !g.fill || g.w > 0.0) {
+            if let Some(c) = board_color(&g.layer) {
+                polyline(&painter, cam, rect, &g.pts, Stroke::new((g.w * cam.scale).clamp(0.6, 3.0), c));
+            }
         }
     }
 
-    // ---- board edge
-    for o in &v.outline {
+    // ---- board edge, holes and cutouts included
+    for o in v.outline.iter().chain(v.holes.iter().flatten()) {
         let mut pts = o.clone();
         if let Some(f) = o.first() {
             pts.push(*f);
@@ -534,8 +574,13 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
                 continue;
             }
             let selected = st.selection.contains(&f.reference);
+            // a hidden reference isn't printed: show it faintly in the part's middle, only when zoomed in or selected
+            if !f.ref_visible && !selected && size < 12.0 {
+                continue;
+            }
             let pos = if f.ref_visible { f.ref_pos } else { f.pos };
-            let c = if selected { theme::SELECT } else { with_alpha(theme::SILK, if f.side == "B" { 110 } else { 230 }) };
+            let alpha = if !f.ref_visible { 70 } else if f.side == "B" { 110 } else { 230 };
+            let c = if selected { theme::SELECT } else { with_alpha(theme::SILK, alpha) };
             painter.text(cam.to_screen(rect, pos), egui::Align2::CENTER_CENTER, &f.reference, egui::FontId::proportional(size), c);
         }
     }

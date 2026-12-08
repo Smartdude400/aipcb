@@ -111,6 +111,12 @@ pub struct Studio {
     show_connections: bool,
     conn_sel: String,
     oai_history: Vec<Value>,
+    /// The running agent only compacts the history (Compact button).
+    compact_run: bool,
+    /// Snapshot taken before the running AI request (board, dir); dropped afterwards if nothing changed.
+    pending_snapshot: Option<(String, PathBuf)>,
+    /// Events still arriving from a run the user stopped.
+    stopping: Option<(std::sync::mpsc::Receiver<AgentEvent>, Instant)>,
 
     // 3D
     viewer: Viewer3d,
@@ -236,6 +242,9 @@ impl Studio {
             show_connections: false,
             conn_sel: String::new(),
             oai_history: Vec::new(),
+            compact_run: false,
+            stopping: None,
+            pending_snapshot: None,
             viewer: Viewer3d::default(),
             live3d: true,
             last_glb_try: None,
@@ -291,7 +300,7 @@ impl Studio {
             Ok("checks") => s.right_tab = RightTab::Checks,
             _ => {}
         }
-        let editor_hook = ["AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER"]
+        let editor_hook = ["AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_UNDO"]
             .iter()
             .any(|k| std::env::var_os(k).is_some());
         match std::env::var("AIPCB_HOME").as_deref() {
@@ -330,7 +339,11 @@ impl Studio {
         if std::env::var("AIPCB_DEMO_CHAT").is_ok() {
             s.demo_chat();
         }
-        // Test hooks: AIPCB_RUN=check|build|... runs a pipeline step, AIPCB_ASK="..." sends a prompt.
+        // Test hooks: AIPCB_UNDO=1 presses Undo (last AI change), AIPCB_RUN=check|build|... runs a pipeline step,
+        // AIPCB_ASK="..." sends a prompt.
+        if std::env::var_os("AIPCB_UNDO").is_some() {
+            s.undo_ai();
+        }
         if let Ok(step) = std::env::var("AIPCB_RUN") {
             s.run_tool(&format!("{}{}", step[..1].to_uppercase(), &step[1..]), &format!("{step}.py"), &[]);
         }
@@ -413,7 +426,9 @@ impl Studio {
         let before = self.boards_before_run.clone().unwrap_or_default();
         let mut opened = None;
         for b in now.iter().filter(|b| !before.contains(*b)) {
-            if BoardFiles::new(&self.root, b).view.exists() {
+            // only a board this run worked on (its name is in one of the AI's tool calls), not one another program made
+            let ours = self.chat.iter().any(|c| matches!(c, ChatItem::Tool { input, by_user: false, .. } if input.contains(b.as_str())));
+            if ours && BoardFiles::new(&self.root, b).view.exists() {
                 opened = Some(b.clone());
             }
         }
@@ -640,6 +655,7 @@ impl Studio {
         };
         let refs: Vec<String> = self.selection.iter().cloned().collect();
         let prompt = format!("{}{}", self.context_block(), text);
+        self.begin_snapshot(&text);
         self.chat.push(ChatItem::User { text, refs: refs.clone() });
         self.ai_focus = refs.into_iter().collect();
         self.streamed_msgs.clear();
@@ -675,6 +691,7 @@ impl Studio {
             return;
         }
         self.ai_focus = refs.into_iter().collect();
+        self.begin_snapshot(&text);
         self.streamed_msgs.clear();
         self.got_result = false;
         self.stderr_tail.clear();
@@ -687,7 +704,79 @@ impl Studio {
             board: self.board.clone(),
             history: self.oai_history.clone(),
             prompt: format!("{}{}", self.context_block(), text),
+            compact_tokens: self.cfg.compact_tokens,
+            compact_only: false,
         };
+        self.compact_run = false;
+        self.agent = Some(oai_agent::start(req, self.ctx.clone()));
+    }
+
+    /// Save the current board's files so the AI's change can be undone.
+    fn begin_snapshot(&mut self, prompt: &str) {
+        let label: String = prompt.chars().take(80).collect();
+        self.pending_snapshot = model::snapshot(&self.root, &self.board, &label).map(|d| (self.board.clone(), d));
+    }
+
+    /// After a run: keep the snapshot only if the AI changed something.
+    fn end_snapshot(&mut self) {
+        if let Some((board, dir)) = self.pending_snapshot.take() {
+            if !model::snapshot_differs(&self.root, &board, &dir) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// The newest undoable AI change of the current board.
+    pub(crate) fn last_snapshot(&self) -> Option<model::Snapshot> {
+        model::snapshots(&self.root, &self.board).into_iter().next()
+    }
+
+    /// Undo (or, pressed again, redo) the last AI change: restore the files, then rebuild.
+    pub(crate) fn undo_ai(&mut self) {
+        if self.agent.is_some() || self.jobs.iter().any(|j| !j.silent) {
+            return;
+        }
+        let Some(snap) = self.last_snapshot() else { return };
+        let redo = snap.label.starts_with("Redo: ");
+        match model::restore_snapshot(&self.root, &self.board, &snap) {
+            Ok(_) => {
+                let what = snap.label.trim_start_matches("Redo: ").to_string();
+                let text = if redo { format!("Redid the AI change: “{what}”.") } else { format!("Undid the AI change: “{what}”. Press Undo again to redo it.") };
+                self.chat.push(ChatItem::Note { text, color: theme::INFO });
+                self.toast(if redo { "Redone".to_string() } else { "Undone".to_string() }, theme::ACCENT);
+                self.run_tool("Build", "build.py", &[]);
+            }
+            Err(e) => self.chat.push(ChatItem::Note { text: format!("Undo failed: {e}"), color: theme::ERROR }),
+        }
+    }
+
+    /// Estimated size of the chat history in tokens (OpenAI-compatible backends; Claude Code manages its own).
+    pub(crate) fn context_tokens(&self) -> usize {
+        oai_agent::estimate_tokens(&self.oai_history)
+    }
+
+    /// Summarize the older part of the conversation now (the Compact button).
+    pub(crate) fn compact_now(&mut self) {
+        if self.agent.is_some() || self.cfg.active == "claude-code" || self.oai_history.is_empty() {
+            return;
+        }
+        let Some(ep) = self.cfg.active_endpoint().cloned() else { return };
+        self.streamed_msgs.clear();
+        self.got_result = false;
+        self.stderr_tail.clear();
+        self.activity = "Compacting the conversation…".into();
+        self.run_started = Some(Instant::now());
+        let req = oai_agent::Request {
+            tools: ep.tools.unwrap_or(true),
+            ep,
+            root: self.root.clone(),
+            board: self.board.clone(),
+            history: self.oai_history.clone(),
+            prompt: String::new(),
+            compact_tokens: self.cfg.compact_tokens,
+            compact_only: true,
+        };
+        self.compact_run = true;
         self.agent = Some(oai_agent::start(req, self.ctx.clone()));
     }
 
@@ -810,6 +899,19 @@ impl Studio {
     }
 
     fn pump_agent(&mut self) {
+        if let Some((rx, t)) = &self.stopping {
+            let mut done = t.elapsed().as_secs() > 10;
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    AgentEvent::History(h) => self.oai_history = h,
+                    AgentEvent::Exited(_) => done = true,
+                    _ => {}
+                }
+            }
+            if done {
+                self.stopping = None;
+            }
+        }
         let Some(run) = &self.agent else { return };
         let mut events = Vec::new();
         // Disconnected: every sender is gone, so nothing more can arrive (e.g. the agent thread died).
@@ -878,6 +980,23 @@ impl Studio {
                 AgentEvent::Done { result, is_error, cost_usd, duration_ms, turns } => {
                     self.got_result = true;
                     exited = true; // the answer is complete: don't wait for the process to close its pipes
+                    // a tool whose result never arrived is over now too
+                    for c in self.chat.iter_mut() {
+                        if let ChatItem::Tool { status, by_user: false, .. } = c {
+                            if *status == Status::Running {
+                                *status = if is_error { Status::Failed } else { Status::Ok };
+                            }
+                        }
+                    }
+                    self.end_snapshot();
+                    let shown = self.chat.iter().rev().take(4).any(|c| matches!(c, ChatItem::Assistant { text, .. } if text.contains(result.trim())));
+                    if is_error && !self.compact_run && !result.trim().is_empty() && result.trim() != "Stopped" && !shown {
+                        self.chat.push(ChatItem::Note { text: result.trim().to_string(), color: theme::ERROR });
+                    }
+                    if self.compact_run {
+                        self.chat.push(ChatItem::Note { text: result, color: if is_error { theme::ERROR } else { theme::INFO } });
+                        continue;
+                    }
                     if result.contains("Failed to authenticate") || result.contains("/login") {
                         self.auth_problem = true;
                     }
@@ -902,6 +1021,8 @@ impl Studio {
                     }
                 }
                 AgentEvent::History(h) => self.oai_history = h,
+                AgentEvent::Status(t) => self.activity = t,
+                AgentEvent::Note(t) => self.chat.push(ChatItem::Note { text: t, color: theme::INFO }),
                 AgentEvent::Exited(code) => {
                     exited = true;
                     if !self.got_result {
@@ -948,6 +1069,9 @@ impl Studio {
     fn stop_agent(&mut self) {
         let Some(a) = self.agent.take() else { return };
         a.stop();
+        self.end_snapshot();
+        // the stopped run still sends its conversation so far (OpenAI-compatible backends); keep listening for it
+        self.stopping = Some((a.rx, Instant::now()));
         for c in self.chat.iter_mut() {
             if let ChatItem::Tool { status, by_user: false, .. } = c {
                 if *status == Status::Running {
