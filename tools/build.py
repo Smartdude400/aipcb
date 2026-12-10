@@ -4,7 +4,8 @@
 
 1. Runs circuits/<board>.py (SKiDL code) and SKiDL's ERC.
 2. Writes build/<board>/netlist.json (parts, footprints, pin->net map) and a KiCad .net file.
-3. Draws the schematic (build/<board>/schematic/*.svg) for viewing.
+3. Draws the schematic for viewing: one titled block per function on an overview page
+   (build/<board>/schematic/<board>.svg, groups/*.svg, index.json; see tools/schematic.py).
 4. Calls tools/kicad_sync.py in KiCad's Python to create/update boards/<board>/<board>.kicad_pcb,
    keeping existing placement and routing.
 
@@ -31,9 +32,15 @@ Optional names a circuit file may define at top level:
              {"net": "VSERVO", "layer": "top", "area": [2, 30, 58, 43], "priority": 1, "connect": "solid"}]
         # area [x1, y1, x2, y2] or "points"; higher priority wins where pours overlap; connect: tht_thermal (default:
         # solid on SMD pads, thermal reliefs on through-hole pads), solid or thermal. Pours fill during autoroute/check.
+    SCHEMATIC = {"groups": {"USB-C": "J1 R1 R2", "MCU": "U1 Y1 C1 C2", "Servo outputs": "J1? R2?"},
+                 "columns": [["USB-C"], ["MCU"], ["Servo outputs"]]}
+        # schematic blocks (refs or globs) and their left-to-right order; parts in no group are grouped
+        # automatically (each IC or connector with its passives). Without SCHEMATIC everything is automatic.
+    ROTATIONS = {"U3": 180, "SOT-23*": 180}  # JLCPCB placement corrections (degrees added in cpl.csv), see fab.py
     PLACEMENT = {"U1": [15, 10, 90], "J1": [3, 10, 0, "bottom"]}
         # mm from the board's top-left corner, rotation in degrees, optional side.
         # Applied only with --place, so moves made later in the KiCad GUI are not overwritten.
+        # tools/edit.py (move/rotate/flip/align by reference) updates the board and this dict together.
 
 Flags: --place (apply PLACEMENT), --no-schematic
 """
@@ -51,9 +58,47 @@ from common import CIRCUITS, KICAD_PY, LOCAL_SYMBOLS, ROOT, board_paths, run, se
 
 setup_kicad_env()
 
+import logging  # noqa: E402
+
+# Importing SKiDL probes every KiCad version's fp-lib-table and warns about each missing one: harmless noise
+# (footprints come from KiCad 10 itself), so keep it quiet.
+logging.disable(logging.WARNING)
 import skidl  # noqa: E402
 from skidl import KICAD10, set_default_tool  # noqa: E402
-from skidl.logger import erc_logger  # noqa: E402
+
+logging.disable(logging.NOTSET)
+
+from skidl.logger import erc_logger, rt_logger  # noqa: E402
+
+MIN_TEXT = 0.8  # mm: JLCPCB's smallest readable silkscreen text (KiCad's DRC checks it too)
+NOISE = ("fp-lib-table file was not found", "Missing tag on ", "found while generating netlist",
+         "No errors or warnings found while running ERC")  # harmless SKiDL messages: footprints come from KiCad
+
+
+class _Quiet(logging.Filter):
+    def filter(self, record):
+        return not any(n in record.getMessage() for n in NOISE)
+
+
+class _Collect(logging.Handler):
+    """Keeps ERC messages so build.py can store them in netlist.json (Studio lists them in Checks)."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.items = []
+
+    def emit(self, record):
+        if record.levelno >= logging.WARNING:
+            self.items.append({"level": "error" if record.levelno >= logging.ERROR else "warning",
+                               "message": record.getMessage().strip()})
+
+
+def quiet_skidl():
+    """Drop SKiDL's harmless messages (see NOISE). skidl.reset() rebuilds its loggers, so this runs after it."""
+    for lg in (rt_logger, erc_logger, logging.getLogger("skidl")):
+        for h in lg.handlers:
+            if not any(isinstance(f, _Quiet) for f in h.filters):
+                h.addFilter(_Quiet())
 
 
 def _num(v):
@@ -125,6 +170,8 @@ def check_layout(board, silk, labels):
             for k in ("size", "width", "thickness", "radius"):
                 if k in it and not (_num(it[k]) and (it[k] > 0 or (k == "radius" and it[k] == 0))):
                     err.append(f"{where} {k} must be a positive number (mm)")
+            if "text" in it and _num(it.get("size")) and 0 < it["size"] < MIN_TEXT and "Cu" not in str(it.get("layer", "")):
+                err.append(f"{where} text size {it['size']} mm is below {MIN_TEXT} mm, the smallest JLCPCB prints")
             pts = []
             if "text" in it:
                 if not _pt(it.get("at")):
@@ -157,6 +204,9 @@ def check_layout(board, silk, labels):
         if not isinstance(labels, dict):
             err.append("LABELS must be a dict like {\"size\": 0.8, \"hide\": [\"C*\"]}")
         else:
+            if _num(labels.get("size")) and 0 < labels["size"] < MIN_TEXT:
+                err.append(f"LABELS size {labels['size']} mm is below {MIN_TEXT} mm, the smallest text JLCPCB prints "
+                           "(KiCad's DRC would flag every label)")
             for k in ("size", "thickness"):
                 if k in labels and not (_num(labels[k]) and labels[k] > 0):
                     err.append(f"LABELS {k} must be a positive number (mm)")
@@ -261,6 +311,7 @@ def main():
     os.chdir(paths["build"])  # SKiDL drops .erc/.log/_sklib.py files in the working directory
     set_default_tool(KICAD10)
     skidl.reset()
+    quiet_skidl()
     if LOCAL_SYMBOLS.is_dir():  # project symbol libraries (libs/symbols/*.kicad_sym) win over stock ones
         sym_paths = skidl.lib_search_paths[KICAD10]
         if str(LOCAL_SYMBOLS) not in sym_paths:
@@ -272,8 +323,13 @@ def main():
         if not getattr(p, "tag", None):
             p.tag = p.ref
 
+    collect_erc = _Collect()
+    erc_logger.addHandler(collect_erc)
     circuit.ERC()
+    erc_logger.removeHandler(collect_erc)
     erc_err, erc_warn = erc_logger.error.count, erc_logger.warning.count
+    # unconnected pins are the ERC findings that matter most: check.py --strict and fab.py refuse them
+    unconnected = [m["message"] for m in collect_erc.items if "unconnected" in m["message"].lower()]
 
     problems, notes = check_layout(g.get("BOARD"), g.get("SILKSCREEN"), g.get("LABELS"))
     problems += check_rules(g.get("RULES"), g.get("NETCLASSES"), g.get("POURS"), {n.name for n in circuit.nets})
@@ -289,14 +345,19 @@ def main():
     data["rules"] = g.get("RULES")
     data["netclasses"] = g.get("NETCLASSES")
     data["pours"] = g.get("POURS")
+    data["schematic"] = g.get("SCHEMATIC")
+    data["rotations"] = g.get("ROTATIONS")
     data["name"] = name
-    data["erc"] = {"errors": erc_err, "warnings": erc_warn}
+    data["erc"] = {"errors": erc_err, "warnings": erc_warn, "messages": collect_erc.items, "unconnected": unconnected}
     paths["netlist_json"].write_text(json.dumps(data, indent=2), encoding="utf-8")
     circuit.generate_netlist(file_=str(paths["build"] / f"{name}.net"))
 
     if "--no-schematic" not in sys.argv:
         try:
-            circuit.generate_svg(top_name=name, filepath=str(paths["build"] / "schematic"), flatness=1.0)
+            from schematic import draw
+            t1 = time.time()
+            blocks = draw(circuit, name, paths["build"] / "schematic", g.get("SCHEMATIC"), g.get("PLACEMENT"))
+            print(f"SCHEMATIC {name}: {len(blocks)} blocks ({', '.join(blocks)}) ({time.time() - t1:.1f}s)")
         except Exception as e:  # schematic drawing is a viewing aid; never block the board build
             print(f"WARNING: schematic SVG not generated: {e}")
 
@@ -307,7 +368,8 @@ def main():
     sys.stdout.write(res.stdout)
     if res.returncode != 0:
         sys.stderr.write(res.stderr)
-        raise SystemExit("kicad_sync failed")
+        why = [ln.strip() for ln in (res.stderr + res.stdout).splitlines() if ln.strip() and not ln.startswith(" ")]
+        raise SystemExit(f"Board sync failed: {why[-1] if why else 'see the output'}")
 
     print(
         f"\nBUILD {name}: {len(data['parts'])} parts, {len(data['nets'])} nets, "
@@ -316,5 +378,52 @@ def main():
     sys.exit(1 if erc_err else 0)
 
 
+def circuit_line(name, exc):
+    """The line in circuits/<name>.py where the exception happened (None if it wasn't in the circuit file)."""
+    import traceback
+    src = str((CIRCUITS / f"{name}.py").resolve()).lower()
+    if isinstance(exc, SyntaxError) and exc.filename and str(Path(exc.filename).resolve()).lower() == src:
+        return exc.lineno
+    line = None
+    for fr in traceback.extract_tb(exc.__traceback__):
+        if str(Path(fr.filename).resolve()).lower() == src:
+            line = fr.lineno
+    return line
+
+
+def write_status(name, ok, message="", line=None):
+    """build/<board>/build_status.json: Studio shows a failed build (and the circuit line) from it."""
+    if not name or not (CIRCUITS / f"{name}.py").exists():
+        return
+    d = board_paths(name)["build"]
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "build_status.json").write_text(json.dumps({"ok": ok, "message": message, "line": line,
+                                                     "time": time.time()}), encoding="utf-8")
+
+
+def run_main():
+    name = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else None
+    try:
+        main()
+    except SystemExit as e:
+        if e.code in (0, None):
+            write_status(name, True)
+        elif isinstance(e.code, int):
+            write_status(name, False, "ERC found errors: see the Checks tab")
+        else:
+            write_status(name, False, str(e.code))
+        raise
+    except Exception as e:  # noqa: BLE001  (shown in Studio with the line; the traceback still goes to stderr)
+        import traceback
+        traceback.print_exc()
+        line = circuit_line(name, e) if name else None
+        where = f"circuits/{name}.py line {line}: " if line else ""
+        msg = f"{where}{type(e).__name__}: {e}"
+        print(f"Error: {msg}", file=sys.stderr)
+        write_status(name, False, msg, line)
+        raise SystemExit(1) from None
+    write_status(name, True)
+
+
 if __name__ == "__main__":
-    main()
+    run_main()

@@ -85,7 +85,40 @@ impl Endpoint {
         String::new()
     }
     pub fn needs_key(&self) -> bool {
-        !self.local && self.key().is_empty()
+        !self.is_local() && self.key().is_empty()
+    }
+    /// A server on this machine or the local network: a local preset, or a custom endpoint whose address is
+    /// localhost, 127.x, ::1, a private LAN range or a .local/.lan name. Thinking controls differ for these.
+    pub fn is_local(&self) -> bool {
+        self.local || is_local_url(&self.base_url)
+    }
+}
+
+pub fn is_local_url(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let hostport = rest.split('/').next().unwrap_or("");
+    let host = if let Some(h) = hostport.strip_prefix('[') { h.split(']').next().unwrap_or("") } else { hostport.rsplit_once(':').map_or(hostport, |(h, _)| h) };
+    let host = host.to_ascii_lowercase();
+    if host == "localhost" || host == "::1" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".lan") {
+        return true;
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::is_local_url;
+    #[test]
+    fn local_urls() {
+        for u in ["http://127.0.0.1:8085/v1", "http://localhost:11434", "http://192.168.1.20:8080/v1", "http://10.0.0.5/v1", "http://[::1]:8000/v1", "http://gpu-box.local:8080"] {
+            assert!(is_local_url(u), "{u}");
+        }
+        for u in ["https://api.openai.com/v1", "https://openrouter.ai/api/v1", "http://8.8.8.8/v1", ""] {
+            assert!(!is_local_url(u), "{u}");
+        }
     }
 }
 
@@ -102,11 +135,27 @@ pub struct Config {
     pub home_on_start: bool,
     /// OpenAI-compatible backends: compact the chat history past this many tokens (estimated); 0 = never.
     pub compact_tokens: usize,
+    /// Text editor command for "Open in editor" ({file} and {line} are filled in); empty = VS Code, Notepad++ or Notepad.
+    pub editor: String,
+    /// Thinking level per AI backend id ("claude-code" or an endpoint id): off, low, medium, high, max; missing = default.
+    pub thinking: std::collections::BTreeMap<String, String>,
+    /// Motion: the living backdrops, current flow, bursts and hover easing (Settings → Appearance).
+    pub animations: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { active: "claude-code".into(), endpoints: Vec::new(), explode: 0.0, recent: Vec::new(), home_on_start: true, compact_tokens: crate::oai_agent::DEFAULT_COMPACT }
+        Self {
+            active: "claude-code".into(),
+            endpoints: Vec::new(),
+            explode: 0.0,
+            recent: Vec::new(),
+            home_on_start: true,
+            compact_tokens: crate::oai_agent::DEFAULT_COMPACT,
+            editor: String::new(),
+            thinking: Default::default(),
+            animations: true,
+        }
     }
 }
 

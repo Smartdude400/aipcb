@@ -28,6 +28,68 @@
   header (or Ctrl+K) puts them back and rebuilds; press it again to redo.
 - The parts search retries when the free JLCPCB search service is briefly down, and every tool answers `--help`.
 - When an AI request fails before it starts (no server, bad key), the chat now says why.
+- **Readable schematics.** The schematic is drawn as titled blocks, one per function (USB, power, MCU, servo
+  outputs ...), with net labels between them. Repeated channels become one block. Name your own blocks and their
+  order with `SCHEMATIC = {"groups": {...}, "columns": [...]}`; anything left out is grouped automatically.
+  The Schematic tab zooms with the mouse wheel, pans by dragging, jumps to a block, and selects a part when you
+  click it (parts selected on the board are outlined there too).
+- **Move parts by reference.** `uv run tools/edit.py <board> move C2 12 8` (also nudge, rotate, flip, lock, align,
+  distribute, unroute, info) edits the board and keeps `PLACEMENT` in the circuit file in step. The AI uses it
+  instead of writing its own pcbnew scripts; local models get `board_query` and `edit_board` tools for it.
+- **Thinking level and speed.** A 🧠 picker next to the AI picker sets how hard the model thinks (Claude Code: low
+  to max; local reasoning models: off to high). The tokens-per-second rate shows under the chat box and in each
+  "Done" line.
+- **Chat history.** Every conversation is saved per board (next to Studio's settings, not in the project). The 🕘
+  button in the Copilot header reopens an earlier chat, with its memory, or deletes it.
+- **Rename and delete projects** from the ⋯ menu on each project card. Delete moves the files to the Recycle Bin.
+- **Failed builds say why.** The top bar shows "Build failed", the Checks tab shows the error, and the Code tab
+  marks the line (syntax errors, unknown footprints, bad settings). ERC warnings are listed in Checks, and
+  `check.py --strict` (so also the fab export) refuses unconnected pins.
+- **Fab files for JLCPCB.** Parts without an LCSC number are left out of the BOM and placement files and listed (you
+  solder them). Rotations are 0-359, and `ROTATIONS = {"U3": 180}` corrects parts JLCPCB's preview shows turned.
+  Text smaller than 0.8 mm is caught at build time. DRC positions are in mm from the board's corner.
+- **Better part search.** An exact part number comes first, and values like "100nF 0402" or "5.1k 0402" find
+  JLCPCB's basic parts.
+- **Fixes:** part counts no longer include mounting holes; parts sort C1, C2, C10; Objects and Nets have their own
+  filters; no more thin lines across copper pours or unrouted lines running off the board; the Layers panel folds
+  away; notices no longer cover buttons; the Connections window says when a local server isn't running; the command
+  palette ranks results and has rotate, flip, lock and BOM commands (R rotates and Shift+F flips selected parts);
+  KiCad and the editor open by program path, not file association; "yesterday" instead of "1 days ago"; quieter
+  build output.
+- **Local AI fixes:** a custom endpoint on localhost or the LAN now counts as local, so "off" really turns thinking
+  off; a server error in the middle of an answer is shown instead of an empty reply; a crash inside one AI tool (a web
+  search result with "&" next to "•" did it) no longer ends the run; reading an image gives a clear message; the text
+  search skips generated board data; chat answers show *italics*.
+- **UI review round** (two reviewer agents, 94 findings): Undo (Ctrl+Z) now covers your own edits too (Route,
+  rotate, flip, moves, Build with placement), not just the AI's; the right-click menu can rotate, flip, lock and
+  unroute parts; a shortcut sheet (? in the view bar, F1); Ctrl+1..4 switch tabs; the board fits beside the layer
+  list; one check status everywhere ("ERC 1 warning · DRC not run"); ERC messages select the parts they name;
+  the Inspect card shows the footprint name and a Datasheet link instead of raw URLs; net pins grouped by part;
+  calmer net highlight; Objects shows the package ("0402"); the AI is named by its model when the connection's
+  name is a number; switching models says the new one doesn't see the chat; "Improve placement" goes to the
+  composer instead of running at once; chat bullets wrap under their text; the History window confirms deletes and
+  closes with Esc; the palette shows matches, keys and a footer; Templates lists the examples plus "Copy a
+  project…"; project cards say which check ("DRC not run", "✖ DRC 26 errors") and drop the repeated name.
+- **Motion:** a living circuit on the Home screen and behind the Copilot welcome, with pulses running along the
+  traces; titles that shimmer; current flowing along the nets of the selected parts, corner brackets that lock onto
+  a selection, and a scan line across the board while Build, Route, Check or Export runs; bursts of particles when a
+  step or an AI run finishes (confetti for Export); chat messages that fade in, bouncing typing dots, toasts with an
+  icon and a draining bar; buttons and cards that glow up on hover. Settings → Appearance → Animations turns it off.
+- **New look:** real icons everywhere (Windows' own Segoe Fluent icon font, nothing to download) instead of text and
+  symbol characters; a deeper slate palette with green, cyan and violet accents; gradient main buttons with a glow;
+  coloured icon tiles on the Copilot and Home cards; a soft glow behind the board. The right panel is wider, and the
+  cursor readout no longer wraps into a column of single characters.
+- **Second UI round:** moving or nudging a part now removes only the tracks that run to it (moving a capacitor
+  used to rip up all of GND); arrow keys nudge the selection, M measures, and a corner readout shows the cursor in
+  board mm and the zoom; the design-rule check runs by itself after each Build or edit, so the ratsnest is always
+  current; after an AI run a note says what changed, with "View changes" (a diff of the circuit file); chat answers
+  have Copy, your last message Edit and Retry; the schematic is dark; the connection in use is listed first in
+  Connections; one dialog style, text scale and icon set (no more colour emoji).
+- **Stitching vias stay off silkscreen text**, and `edit.py` warns when a moved part's pads end up too close to
+  other nets' tracks. PLACEMENT entries keep their side when edit.py rewrites them.
+- **The context meter is right.** It counted only the chat history (about 0.2k of a 4k-token first request). It now
+  counts the system prompt and tool definitions too, shows the server's real token count once it reports one, and
+  compaction stays below the model's context window when the server says how big it is.
 - **Chat compaction.** With local and cloud models, long conversations are trimmed and then summarized once they pass a
   token limit (24k by default; change it in Settings → AI, 0 turns it off). The Copilot footer shows how full the
   context is, with a **Compact** button (also in Ctrl+K). Claude Code compacts on its own.

@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import BUILD, KICAD_SHARE, LOCAL_FOOTPRINTS, LOCAL_SYMBOLS, ROOT  # noqa: E402
+from common import BUILD, KICAD_SHARE, LOCAL_FOOTPRINTS, LOCAL_SYMBOLS  # noqa: E402
 
 INDEX = BUILD / "_index"
 TOP_SYMBOL = re.compile(r'^\t\(symbol "((?:[^"\\]|\\.)*)"', re.M)
@@ -112,7 +112,7 @@ def pins(sym_id):
     if ":" not in sym_id:  # bare name: find the library
         exact = [it["id"] for it in load_index("symbols") if it["id"].split(":", 1)[1].lower() == sym_id.lower()]
         if len(exact) != 1:
-            raise SystemExit(f"Give the symbol as Lib:Name. " + (f"Candidates: {', '.join(exact[:10])}" if exact else
+            raise SystemExit("Give the symbol as Lib:Name. " + (f"Candidates: {', '.join(exact[:10])}" if exact else
                              f"Search with: uv run tools/parts.py symbols {sym_id}"))
         sym_id = exact[0]
     lib, _, name = sym_id.partition(":")
@@ -206,10 +206,70 @@ def web_lcsc_numbers(q, limit=8):
     return found[:limit]
 
 
+PACKAGES = ("01005", "0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
+MULT = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0, "r": 1.0, "k": 1e3, "meg": 1e6}
+
+
+def passive(words):
+    """('capacitors'|'resistors', filters) for queries like '100nF 0402' or '5.1k 0603', else None."""
+    text = " ".join(words).lower().replace(",", ".")
+    pkg = next((w for w in PACKAGES if re.search(rf"\b{w}\b", text)), None)
+    if not pkg:
+        return None
+    m = re.search(r"\b(\d+(?:\.\d+)?)\s*([pnuµ])f?\b", text)
+    if m:  # 100nF, 4.7uF, 22pF
+        return "capacitors", {"package": pkg, "capacitance": f"{float(m.group(1)) * MULT[m.group(2)]:.3e}"}
+    m = re.search(r"\b(\d+(?:\.\d+)?)\s*(k|meg|m|r)?(\d*)\s*(?:ohm|Ω|r)?\b", text.replace(pkg, " "))
+    if m and ("ohm" in text or "Ω" in text or "res" in text or m.group(2) or m.group(3)):
+        val = float(m.group(1) + ("." + m.group(3) if m.group(3) else "")) * MULT[(m.group(2) or "").replace("m", "meg") if m.group(2) == "m" else (m.group(2) or "")]
+        return "resistors", {"package": pkg, "resistance": f"{val:g}"}
+    return None
+
+
+def passive_search(kind, filters, limit=12):
+    url = f"https://jlcsearch.tscircuit.com/{kind}/list.json?" + urllib.parse.urlencode(filters)
+    try:
+        rows = json.loads(_get(url)).get(kind, [])
+    except Exception as e:  # noqa: BLE001
+        print(f"  (jlcsearch {kind} lookup failed: {e})")
+        return []
+    for r in rows:
+        r.setdefault("price", r.get("price1"))
+    rows.sort(key=lambda c: (not c.get("is_basic"), not c.get("is_preferred"), -(c.get("stock") or 0)))
+    return rows[:limit]
+
+
+def _norm(t):
+    return re.sub(r"[^a-z0-9]", "", str(t).lower())
+
+
+def relevance(c, q, words):
+    """Exact part number first, then the share of query words found in the part's number, package and text."""
+    mfr = _norm(c.get("mfr"))
+    if _norm(q) and _norm(q) == mfr:
+        return 100.0
+    hay = " ".join(str(c.get(k) or "") for k in ("mfr", "package", "description")).lower()
+    toks = [w.lower() for w in words if w.strip()]
+    hits = sum(1 for w in toks if w in hay or (_norm(w) and _norm(w) in _norm(hay)))
+    score = 10.0 * hits / max(len(toks), 1)
+    if _norm(q) and _norm(q) in mfr:
+        score += 20
+    return score
+
+
 def lcsc(words):
     q = " ".join(words)
-    comps = jlc_search(q)
+    comps = jlc_search(q, 40)
     source = "jlcsearch"
+    pas = passive(words)
+    if pas:
+        found = passive_search(*pas)
+        if found:
+            seen = {str(c.get("lcsc")) for c in found}
+            comps = found + [c for c in comps if str(c.get("lcsc")) not in seen]
+            source = f"jlcsearch {pas[0]} ({', '.join(f'{k} {v}' for k, v in pas[1].items())}) + text search"
+            for c in found:
+                c["_exact"] = True
     if not any(c.get("is_basic") for c in comps) and not re.fullmatch(r"C\d+", q, re.I):
         # jlcsearch misses many common parts; LCSC's own product pages found by a web search are better
         seen = {str(c.get("lcsc")) for c in comps}
@@ -223,8 +283,13 @@ def lcsc(words):
         if extra:
             comps = extra + comps
             source = "web search of lcsc.com + jlcsearch"
-    comps.sort(key=lambda c: (not c.get("is_basic"), -(c.get("stock") or 0)))
-    print(f"LCSC matching {q!r}: {len(comps)} via {source} (basic parts first, then by stock)")
+    for c in comps:
+        c["_score"] = 50.0 if c.get("_exact") else relevance(c, q, words)
+    if any(c["_score"] > 0 for c in comps):
+        comps = [c for c in comps if c["_score"] > 0]  # drop results that match none of the words
+    comps.sort(key=lambda c: (-c["_score"], not c.get("is_basic"), -(c.get("stock") or 0)))
+    comps = comps[:25]
+    print(f"LCSC matching {q!r}: {len(comps)} via {source} (best match first, then basic parts, then by stock)")
     for c in comps:
         kind = "basic" if c.get("is_basic") else ("preferred" if c.get("is_preferred") else "extended")
         stock = c.get("stock")

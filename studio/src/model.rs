@@ -45,6 +45,13 @@ pub struct Footprint {
     pub graphics: Vec<Graphic>,
 }
 
+impl Footprint {
+    /// A mounting hole drawn from BOARD holes (MH1..): not a part, not in the BOM.
+    pub fn is_hole(&self) -> bool {
+        self.fields.get("aipcb").is_some_and(|v| v == "hole")
+    }
+}
+
 #[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Pad {
@@ -81,6 +88,8 @@ pub struct Zone {
     pub net: String,
     pub name: String,
     pub polys: Vec<Vec<P>>,
+    /// Holes of each fill polygon (fills are exported unfractured since this version; empty for older view.json).
+    pub holes: Vec<Vec<Vec<P>>>,
     pub outline: Vec<P>,
 }
 
@@ -186,11 +195,59 @@ pub struct NetPart {
     pub mpn: String,
 }
 
-#[derive(Deserialize, Clone, Default, Debug, Copy)]
+#[derive(Deserialize, Clone, Default, Debug)]
 #[serde(default)]
 pub struct Erc {
     pub errors: usize,
     pub warnings: usize,
+    /// Every ERC message (build.py keeps them since this version).
+    pub messages: Vec<ErcMsg>,
+    /// The "Unconnected pin" warnings: check.py --strict refuses them.
+    pub unconnected: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct ErcMsg {
+    pub level: String,
+    pub message: String,
+}
+
+/// build/<board>/build_status.json, written by every build.py run (from Studio, the AI or a terminal).
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct BuildStatus {
+    pub ok: bool,
+    pub message: String,
+    /// Line in the circuit file, when the error happened there.
+    pub line: Option<usize>,
+}
+
+/// Natural order for references and names: C2 before C10.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    fn split(s: &str) -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for c in s.chars() {
+            let d = c.is_ascii_digit();
+            match out.last_mut() {
+                Some((ld, t)) if *ld == d => t.push(c),
+                _ => out.push((d, c.to_string())),
+            }
+        }
+        out
+    }
+    let (x, y) = (split(a), split(b));
+    for ((dx, tx), (dy, ty)) in x.iter().zip(y.iter()) {
+        let o = if *dx && *dy {
+            tx.trim_start_matches('0').len().cmp(&ty.trim_start_matches('0').len()).then_with(|| tx.trim_start_matches('0').cmp(ty.trim_start_matches('0')))
+        } else {
+            tx.to_lowercase().cmp(&ty.to_lowercase())
+        };
+        if o != std::cmp::Ordering::Equal {
+            return o;
+        }
+    }
+    x.len().cmp(&y.len())
 }
 
 // ---------------------------------------------------------------- loading helpers
@@ -216,6 +273,7 @@ pub struct BoardFiles {
     pub netlist: PathBuf,
     pub schematic: PathBuf,
     pub render_dir: PathBuf,
+    pub status: PathBuf,
 }
 
 impl BoardFiles {
@@ -230,6 +288,7 @@ impl BoardFiles {
             netlist: b.join("netlist.json"),
             schematic: b.join("schematic").join(format!("{name}.svg")),
             render_dir: b.join("render"),
+            status: b.join("build_status.json"),
         }
     }
 }
@@ -402,12 +461,75 @@ pub fn duplicate_project(root: &Path, from: &str, to: &str) -> Result<(), String
     check_free(root, to)?;
     let src = BoardFiles::new(root, from);
     let dst = BoardFiles::new(root, to);
-    std::fs::copy(&src.circuit, &dst.circuit).map_err(|e| format!("Copying the circuit failed: {e}"))?;
+    let text = std::fs::read_to_string(&src.circuit).map_err(|e| format!("Reading the circuit failed: {e}"))?;
+    // the copy says where it came from, so its card doesn't look like the original
+    let text = match text.trim_start().strip_prefix("\"\"\"") {
+        Some(rest) => format!("\"\"\"Copy of {from}: {}", rest.trim_start()),
+        None => format!("\"\"\"Copy of {from}.\"\"\"\n{text}"),
+    };
+    std::fs::write(&dst.circuit, text).map_err(|e| format!("Writing the copy failed: {e}"))?;
     if src.pcb.exists() {
         if let Some(d) = dst.pcb.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
         std::fs::copy(&src.pcb, &dst.pcb).map_err(|e| format!("Copying the board failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Rename a project: its circuit file, board folder and the KiCad files in it. Build outputs are dropped (the next
+/// build makes them again).
+pub fn rename_project(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    valid_name(to)?;
+    check_free(root, to)?;
+    let src = BoardFiles::new(root, from);
+    let dst = BoardFiles::new(root, to);
+    if !src.circuit.exists() {
+        return Err(format!("{from} has no circuit file"));
+    }
+    let old_dir = root.join("boards").join(from);
+    let new_dir = root.join("boards").join(to);
+    if old_dir.exists() {
+        std::fs::rename(&old_dir, &new_dir).map_err(|e| format!("Renaming the board folder failed (is it open in KiCad?): {e}"))?;
+        for ext in ["kicad_pcb", "kicad_pro", "kicad_prl", "kicad_dru"] {
+            let f = new_dir.join(format!("{from}.{ext}"));
+            if f.exists() {
+                std::fs::rename(&f, new_dir.join(format!("{to}.{ext}"))).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    std::fs::rename(&src.circuit, &dst.circuit).map_err(|e| format!("Renaming the circuit failed: {e}"))?;
+    let _ = std::fs::remove_dir_all(root.join("build").join(from));
+    Ok(())
+}
+
+/// Move a project's circuit, board folder and build outputs to the Recycle Bin.
+pub fn delete_project(root: &Path, name: &str) -> Result<(), String> {
+    valid_name(name)?;
+    let f = BoardFiles::new(root, name);
+    for p in [f.circuit.clone(), root.join("boards").join(name), root.join("build").join(name)] {
+        if p.exists() {
+            recycle(&p)?;
+        }
+    }
+    Ok(())
+}
+
+/// Send a file or folder to the Windows Recycle Bin (the path goes in an environment variable, never in the command).
+pub fn recycle(path: &Path) -> Result<(), String> {
+    let script = "Add-Type -AssemblyName Microsoft.VisualBasic; $p = $env:AIPCB_RECYCLE; \
+        if (Test-Path -LiteralPath $p -PathType Container) { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') } \
+        else { [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($p, 'OnlyErrorDialogs', 'SendToRecycleBin') }";
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script]).env("AIPCB_RECYCLE", path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // no console window
+    }
+    let out = cmd.output().map_err(|e| format!("Could not start PowerShell: {e}"))?;
+    if !out.status.success() || path.exists() {
+        return Err(format!("Could not move {} to the Recycle Bin: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(())
 }
@@ -432,6 +554,64 @@ fn snap_targets(root: &Path, board: &str) -> [PathBuf; 3] {
 
 fn history_dir(root: &Path, board: &str) -> PathBuf {
     root.join("build").join(board).join("history")
+}
+
+/// Line diff of two texts: ('=', line) unchanged, ('-', line) removed, ('+', line) added. Common head and tail are
+/// trimmed first, then an LCS table over the middle (circuit files are small).
+pub fn line_diff(a: &str, b: &str) -> Vec<(char, String)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let (am, bm) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let mut out: Vec<(char, String)> = a[..head].iter().map(|l| ('=', l.to_string())).collect();
+    if am.len() * bm.len() > 4_000_000 {
+        out.extend(am.iter().map(|l| ('-', l.to_string())));
+        out.extend(bm.iter().map(|l| ('+', l.to_string())));
+    } else {
+        let (n, m) = (am.len(), bm.len());
+        let mut t = vec![0u32; (n + 1) * (m + 1)];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                t[i * (m + 1) + j] = if am[i] == bm[j] { t[(i + 1) * (m + 1) + j + 1] + 1 } else { t[(i + 1) * (m + 1) + j].max(t[i * (m + 1) + j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && am[i] == bm[j] {
+                out.push(('=', am[i].to_string()));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || t[(i + 1) * (m + 1) + j] >= t[i * (m + 1) + j + 1]) {
+                out.push(('-', am[i].to_string())); // removals first, as diffs usually show them
+                i += 1;
+            } else {
+                out.push(('+', bm[j].to_string()));
+                j += 1;
+            }
+        }
+    }
+    out.extend(a[a.len() - tail..].iter().map(|l| ('=', l.to_string())));
+    out
+}
+
+/// References whose position or rotation differs between two .kicad_pcb texts.
+pub fn moved_parts(old: &str, new: &str) -> Vec<String> {
+    fn places(s: &str) -> std::collections::HashMap<String, String> {
+        let mut m = std::collections::HashMap::new();
+        for block in s.split("\n\t(footprint ").skip(1) {
+            let at = block.find("(at ").map(|i| block[i..].split(')').next().unwrap_or("").to_string()).unwrap_or_default();
+            const KEY: &str = "(property \"Reference\" \"";
+            if let Some(i) = block.find(KEY) {
+                let r = block[i + KEY.len()..].split('"').next().unwrap_or("").to_string();
+                m.insert(r, at);
+            }
+        }
+        m
+    }
+    let (a, b) = (places(old), places(new));
+    let mut v: Vec<String> = b.iter().filter(|(r, at)| a.get(*r).is_some_and(|x| x != *at)).map(|(r, _)| r.clone()).collect();
+    v.sort_by(|x, y| natural_cmp(x, y));
+    v
 }
 
 /// Save the board's files before the AI changes them. None when the board has no files yet.
@@ -503,6 +683,81 @@ pub fn restore_snapshot(root: &Path, board: &str, snap: &Snapshot) -> Result<Str
     };
     std::fs::write(snap.dir.join("label.txt"), &label).map_err(|e| e.to_string())?;
     Ok(label)
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::*;
+    #[test]
+    fn line_diff_and_moved_parts() {
+        let d = line_diff("a
+b
+c
+d", "a
+B
+c
+d
+e");
+        assert_eq!(d.iter().map(|x| x.0).collect::<String>(), "=-+==+");
+        let added: Vec<&str> = d.iter().filter(|x| x.0 == '+').map(|x| x.1.as_str()).collect();
+        assert_eq!(added, ["B", "e"]);
+        let old = "(kicad_pcb
+	(footprint \"R\"
+		(at 10 20)
+		(property \"Reference\" \"R1\")
+	)
+	(footprint \"C\"
+		(at 5 5)
+		(property \"Reference\" \"C1\")
+	)";
+        let new = old.replace("(at 10 20)", "(at 11 20)");
+        assert_eq!(moved_parts(old, &new), ["R1"]);
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    #[test]
+    fn rename_moves_circuit_board_and_kicad_files() {
+        let root = std::env::temp_dir().join(format!("aipcb_rename_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("circuits")).unwrap();
+        std::fs::create_dir_all(root.join("boards/a1")).unwrap();
+        std::fs::create_dir_all(root.join("build/a1")).unwrap();
+        std::fs::write(root.join("circuits/a1.py"), "x").unwrap();
+        std::fs::write(root.join("boards/a1/a1.kicad_pcb"), "p").unwrap();
+        std::fs::write(root.join("boards/a1/a1.kicad_pro"), "j").unwrap();
+        rename_project(&root, "a1", "b2").unwrap();
+        assert!(root.join("circuits/b2.py").exists() && !root.join("circuits/a1.py").exists());
+        assert!(root.join("boards/b2/b2.kicad_pcb").exists() && root.join("boards/b2/b2.kicad_pro").exists());
+        assert!(!root.join("build/a1").exists());
+        assert!(rename_project(&root, "b2", "bad name").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore] // touches the real Recycle Bin: cargo test -- --ignored
+    fn delete_goes_to_recycle_bin() {
+        let root = std::env::temp_dir().join(format!("aipcb_delete_{}", std::process::id()));
+        std::fs::create_dir_all(root.join("circuits")).unwrap();
+        std::fs::create_dir_all(root.join("boards/zz_del")).unwrap();
+        std::fs::write(root.join("circuits/zz_del.py"), "x").unwrap();
+        delete_project(&root, "zz_del").unwrap();
+        assert!(!root.join("circuits/zz_del.py").exists() && !root.join("boards/zz_del").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod natural_tests {
+    use super::natural_cmp;
+    #[test]
+    fn orders_numbers_by_value() {
+        let mut v = vec!["C10", "C2", "C1", "R1", "C20", "U1", "c3"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["C1", "C2", "c3", "C10", "C20", "R1", "U1"]);
+    }
 }
 
 #[cfg(test)]

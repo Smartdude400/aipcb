@@ -307,7 +307,7 @@ def sync_holes(board, cfg):
     want = [(round(ox + x, 4), round(oy + y, 4), d, pad) for x, y, d, pad in specs]
     have = sorted((round(pcbnew.ToMM(fp.GetPosition().x), 4), round(pcbnew.ToMM(fp.GetPosition().y), 4),
                    fp.GetFieldText("aipcb_d")) for fp in old)
-    if have == sorted((x, y, f"{d}:{pad}") for x, y, d, pad in want):
+    if have == sorted((x, y, f"{d}:{pad}:2") for x, y, d, pad in want):
         return ""
     for fp in old:
         board.Delete(fp)
@@ -342,14 +342,15 @@ def sync_holes(board, cfg):
         cy.SetEnd(pcbnew.VECTOR2I_MM(max(d, float(pad or 0)) / 2 + 0.5, 0))
         cy.SetWidth(MM(0.05))
         fp.Add(cy)
+        # fields first, all hidden on the fab layer: then they move with the footprint (a field added after
+        # SetPosition stayed at the origin and blew up the bounding box) and never touch the silkscreen
+        fp.SetField(HOLE_FIELD, "hole")
+        fp.SetField("aipcb_d", f"{d}:{pad}:2")
+        for f in fp.GetFields():
+            f.SetVisible(False)
+            f.SetLayer(pcbnew.F_Fab)
         board.Add(fp)
         fp.SetPosition(pcbnew.VECTOR2I_MM(x, y))
-        p.SetPosition(pcbnew.VECTOR2I_MM(x, y))
-        cy.Move(pcbnew.VECTOR2I_MM(x, y))
-        fp.SetField(HOLE_FIELD, "hole")
-        fp.SetField("aipcb_d", f"{d}:{pad}")
-        for f in (HOLE_FIELD, "aipcb_d"):
-            fp.GetField(f).SetVisible(False)
     return f"{len(want)} mounting hole(s) drawn" if want else "mounting holes removed"
 
 

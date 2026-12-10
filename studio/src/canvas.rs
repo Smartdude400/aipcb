@@ -61,7 +61,10 @@ impl Cache {
             zones: v
                 .zones
                 .iter()
-                .map(|z| (z.layer.clone(), z.net.clone(), z.polys.iter().map(|p| Tess::new(p)).collect()))
+                .map(|z| {
+                    let polys = z.polys.iter().enumerate().map(|(i, p)| Tess::with_holes(p, z.holes.get(i).map(|h| h.as_slice()).unwrap_or(&[]))).collect();
+                    (z.layer.clone(), z.net.clone(), polys)
+                })
                 .collect(),
             pads: v.footprints.iter().map(|f| f.pads.iter().map(|p| Tess::new(&p.poly)).collect()).collect(),
         }
@@ -149,6 +152,10 @@ pub struct CanvasState<'a> {
     pub hl_net: Option<&'a str>,
     pub focus_marker: Option<P>,
     pub time: f64,
+    /// Seconds since the selection changed (the lock-on animation).
+    pub sel_age: f32,
+    /// A pipeline step is running: a scan line sweeps the board in its colour.
+    pub scan: Option<Color32>,
 }
 
 fn point_in_poly(p: P, poly: &[P]) -> bool {
@@ -252,6 +259,24 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
 
     // ---- background: fine line grid, every 5th line brighter
     painter.rect_filled(rect, 0.0, theme::BG);
+    {
+        // radial glow centred on the board: a fan of triangles, green in the middle, clear at the rim
+        let b = st.view.bbox;
+        let c = cam.to_screen(rect, [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0]);
+        let rad = ((b[2] - b[0]).max(b[3] - b[1]) * cam.scale * 0.95).max(120.0);
+        let mut m = Mesh::default();
+        let inner = with_alpha(theme::ACCENT, 22);
+        m.colored_vertex(c, inner);
+        let n = 48u32;
+        for k in 0..=n {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            m.colored_vertex(c + egui::vec2(a.cos(), a.sin()) * rad, Color32::TRANSPARENT);
+        }
+        for k in 1..=n {
+            m.add_triangle(0, k, k + 1);
+        }
+        painter.add(Shape::mesh(m));
+    }
     let step_mm = [0.5f32, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0]
         .into_iter()
         .find(|s| s * cam.scale >= 14.0)
@@ -277,7 +302,7 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
     let hl = st.hl_net.filter(|n| !n.is_empty());
     let dim = |net: &str, c: Color32| -> Color32 {
         match hl {
-            Some(h) if h != net => with_alpha(c, (c.a() as f32 * 0.25) as u8),
+            Some(h) if h != net => with_alpha(c, (c.a() as f32 * 0.12) as u8), // the rest fades well back
             _ => c,
         }
     };
@@ -302,7 +327,7 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
                 if zl == layer {
                     // Low alpha: overlapping top/bottom pours should read as dark copper, not a colour wash.
                     let base = if *layer == "F" { 34 } else { 20 };
-                    let c = dim(net, with_alpha(*color, if hl == Some(net.as_str()) { 95 } else { base }));
+                    let c = dim(net, with_alpha(*color, if hl == Some(net.as_str()) { base + 30 } else { base })); // a highlighted pour: a bit stronger, not a wash
                     for t in polys {
                         add_tess(&mut m, t, cam, rect, c);
                     }
@@ -315,8 +340,27 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
             thick_line(&painter, cam, rect, &t.pts, t.w, c);
         }
     }
-    // ---- current flowing along the highlighted net: marching dots
+    // ---- current flowing: along the highlighted net, or the nets of the selected parts
+    let mut flow: Vec<(&str, Color32)> = Vec::new();
     if let Some(h) = hl {
+        flow.push((h, Color32::WHITE));
+    } else if !st.selection.is_empty() && st.selection.len() <= 4 && crate::fx::on() {
+        let mut nets: BTreeSet<&str> = BTreeSet::new();
+        for f in v.footprints.iter().filter(|f| st.selection.contains(&f.reference)) {
+            for p in &f.pads {
+                if !p.net.is_empty() && !p.net.starts_with("unconnected") {
+                    nets.insert(p.net.as_str());
+                }
+            }
+        }
+        for n in nets {
+            // a net with this many tracks is a power or ground net: lighting it all up says nothing
+            if v.tracks.iter().filter(|t| t.net == n).count() <= 40 {
+                flow.push((n, theme::net_color(n)));
+            }
+        }
+    }
+    for (h, dot) in flow {
         let spacing = 1.6f32;
         let phase = (st.time as f32 * 2.4).rem_euclid(spacing);
         for t in v.tracks.iter().filter(|t| t.net == h) {
@@ -334,8 +378,8 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
                     let k = d / len;
                     let p = [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
                     let sp = cam.to_screen(rect, p);
-                    painter.circle_filled(sp, r * 1.9, with_alpha(Color32::WHITE, 40));
-                    painter.circle_filled(sp, r, with_alpha(Color32::WHITE, 230));
+                    painter.circle_filled(sp, r * 2.2, with_alpha(dot, 46));
+                    painter.circle_filled(sp, r, with_alpha(dot, 235));
                     d += spacing;
                 }
                 carry = d - len;
@@ -380,7 +424,7 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
                 continue;
             }
             let base = if pad.layers == "B" { brighten(theme::CU_BOT) } else { theme::PAD };
-            let c = if hl.is_some() && hl == Some(pad.net.as_str()) { Color32::WHITE } else { dim(&pad.net, base) };
+            let c = if hl.is_some() && hl == Some(pad.net.as_str()) { brighten(brighten(base)) } else { dim(&pad.net, base) };
             if let Some(t) = st.cache.pads.get(fi).and_then(|p| p.get(pi)) {
                 add_tess(&mut pad_mesh, t, cam, rect, c);
             }
@@ -468,6 +512,26 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
         polyline(&painter, cam, rect, &pts, Stroke::new(2.0, theme::EDGE));
     }
 
+    // ---- a scan line sweeps the board while Build / Route / Check / Export runs
+    if let (Some(col), true) = (st.scan, crate::fx::on()) {
+        let b = v.bbox;
+        let br = Rect::from_two_pos(cam.to_screen(rect, [b[0], b[1]]), cam.to_screen(rect, [b[2], b[3]]));
+        let k = (st.time as f32 * 0.55).fract();
+        let x = br.left() + k * br.width();
+        for i in 0..24 {
+            let xx = x - i as f32 * 3.0;
+            if xx < br.left() {
+                break;
+            }
+            let a = (1.0 - i as f32 / 24.0).powi(2);
+            painter.line_segment([Pos2::new(xx, br.top()), Pos2::new(xx, br.bottom())], Stroke::new(3.0, with_alpha(col, (26.0 * a) as u8)));
+        }
+        painter.line_segment([Pos2::new(x, br.top() - 6.0), Pos2::new(x, br.bottom() + 6.0)], Stroke::new(1.6, with_alpha(col, 230)));
+        painter.circle_filled(Pos2::new(x, br.top() - 6.0), 3.0, col);
+        painter.circle_filled(Pos2::new(x, br.bottom() + 6.0), 3.0, col);
+        ui.ctx().request_repaint();
+    }
+
     // ---- board name and size above the outline
     {
         let p = cam.to_screen(rect, [v.bbox[2], v.bbox[1]]);
@@ -479,9 +543,32 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
     if st.layers.ratsnest {
         if let Some(drc) = st.drc {
             for u in &drc.unconnected_items {
-                let ps: Vec<P> = u.items.iter().filter_map(|i| i.pos.map(|p| [p.x, p.y])).collect();
+                let mut ps: Vec<(P, Option<String>)> = u
+                    .items
+                    .iter()
+                    .filter_map(|i| {
+                        // KiCad gives a zone's first corner as its position: aim at the nearest point of its fill instead
+                        let zone = i.description.strip_prefix("Zone '").and_then(|r| r.split('\'').next()).map(String::from);
+                        i.pos.map(|p| ([p.x, p.y], zone))
+                    })
+                    .collect();
                 if ps.len() >= 2 {
-                    dashed(&painter, cam.to_screen(rect, ps[0]), cam.to_screen(rect, ps[1]), with_alpha(Color32::WHITE, 170));
+                    for k in 0..2 {
+                        if let Some(name) = ps[k].1.clone() {
+                            let other = ps[1 - k].0;
+                            let near = v
+                                .zones
+                                .iter()
+                                .filter(|z| z.name == name)
+                                .flat_map(|z| z.polys.iter().flatten())
+                                .min_by(|a, b| {
+                                    let d = |p: &&P| (p[0] - other[0]).powi(2) + (p[1] - other[1]).powi(2);
+                                    d(a).total_cmp(&d(b))
+                                });
+                            ps[k].0 = near.copied().unwrap_or(other);
+                        }
+                    }
+                    dashed(&painter, cam.to_screen(rect, ps[0].0), cam.to_screen(rect, ps[1].0), with_alpha(Color32::WHITE, 170));
                 }
             }
         }
@@ -543,8 +630,22 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
             pts.push(first);
         }
         if selected {
-            painter.add(Shape::convex_polygon(pts.clone(), with_alpha(theme::SELECT, 28), Stroke::NONE));
+            let breathe = if crate::fx::on() { 0.5 + 0.5 * (st.time as f32 * 2.2).sin() } else { 0.5 };
+            painter.add(Shape::convex_polygon(pts.clone(), with_alpha(theme::SELECT, (20.0 + 22.0 * breathe) as u8), Stroke::NONE));
             painter.add(Shape::line(pts.clone(), Stroke::new(2.0, theme::SELECT)));
+            // corner brackets that close in on the part when it is selected
+            let lock = if crate::fx::on() { (st.sel_age / 0.35).clamp(0.0, 1.0) } else { 1.0 };
+            let e = 1.0 - (1.0 - lock).powi(3);
+            let b = f.bbox;
+            let r0 = Rect::from_two_pos(cam.to_screen(rect, [b[0], b[1]]), cam.to_screen(rect, [b[2], b[3]])).expand(6.0 + 26.0 * (1.0 - e));
+            let arm = (r0.width().min(r0.height()) * 0.28).clamp(5.0, 16.0);
+            let st_b = Stroke::new(2.0, with_alpha(theme::SELECT, (255.0 * e) as u8));
+            for (c, dx, dy) in [(r0.left_top(), 1.0, 1.0), (r0.right_top(), -1.0, 1.0), (r0.left_bottom(), 1.0, -1.0), (r0.right_bottom(), -1.0, -1.0)] {
+                painter.add(Shape::line(vec![c + egui::vec2(arm * dx, 0.0), c, c + egui::vec2(0.0, arm * dy)], st_b));
+            }
+            if lock < 1.0 {
+                ui.ctx().request_repaint();
+            }
         }
         if focused {
             let a = (90.0 + 120.0 * pulse) as u8;

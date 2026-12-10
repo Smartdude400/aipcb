@@ -16,6 +16,8 @@ pub struct Job {
     pub chat_index: usize,
     /// Silent jobs (view refresh) are not shown in the chat.
     pub silent: bool,
+    /// Board files saved before a job that changes the board (Undo restores them); dropped if nothing changed.
+    pub snapshot: Option<std::path::PathBuf>,
 }
 
 pub fn spawn(root: &Path, program: &Path, args: &[String], ctx: egui::Context) -> std::io::Result<Receiver<JobEvent>> {

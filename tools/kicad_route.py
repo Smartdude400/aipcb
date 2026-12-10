@@ -70,7 +70,8 @@ def add_pour(board, net_name, layers=(pcbnew.F_Cu, pcbnew.B_Cu)):
 
 def stitch(board, net_name, pitch, via=0.6, drill=0.3):
     """Vias on a grid wherever the net's filled pour covers the spot on both copper layers with room to spare.
-    Joins top and bottom pours and removes islands. Skips spots near existing vias of any net."""
+    Joins top and bottom pours and removes islands. Skips spots near existing vias of any net and spots on
+    silkscreen (text and lines on either side: the fab clips silkscreen over via holes)."""
     zones = [z for z in board.Zones() if z.GetNetname() == net_name and z.IsFilled()]
     top = [z.GetFilledPolysList(pcbnew.F_Cu) for z in zones if z.GetLayer() == pcbnew.F_Cu]
     bot = [z.GetFilledPolysList(pcbnew.B_Cu) for z in zones if z.GetLayer() == pcbnew.B_Cu]
@@ -84,6 +85,16 @@ def stitch(board, net_name, pitch, via=0.6, drill=0.3):
         return any(all(ps.Contains(pcbnew.VECTOR2I(x + dx, y + dy)) for dx, dy in ring + [(0, 0)]) for ps in polys)
 
     existing = [v.GetPosition() for v in board.GetTracks() if v.GetClass() == "PCB_VIA"]
+    silk_layers = (pcbnew.F_SilkS, pcbnew.B_SilkS)
+    silk = [d for d in board.GetDrawings() if d.GetLayer() in silk_layers]
+    for fp in board.GetFootprints():
+        silk += [g for g in fp.GraphicalItems() if g.GetLayer() in silk_layers]
+        silk += [t for t in (fp.Reference(), fp.Value()) if t.IsVisible() and t.GetLayer() in silk_layers]
+    clear = MM(via / 2 + 0.1)
+
+    def on_silk(x, y):
+        p = pcbnew.VECTOR2I(x, y)
+        return any(d.HitTest(p, clear) for d in silk)
     bb = board.GetBoardEdgesBoundingBox()
     step, near = MM(pitch), MM(max(pitch * 0.6, 1.5))
     added = 0
@@ -92,7 +103,7 @@ def stitch(board, net_name, pitch, via=0.6, drill=0.3):
         x = bb.GetLeft() + step // 2
         while x < bb.GetRight():
             if covered(top, x, y) and covered(bot, x, y) and all(
-                    abs(p.x - x) > near or abs(p.y - y) > near for p in existing):
+                    abs(p.x - x) > near or abs(p.y - y) > near for p in existing) and not on_silk(x, y):
                 v = pcbnew.PCB_VIA(board)
                 v.SetPosition(pcbnew.VECTOR2I(x, y))
                 v.SetWidth(MM(via))
@@ -119,7 +130,7 @@ def stitch(board, net_name, pitch, via=0.6, drill=0.3):
             while y < pb.GetBottom() and not done:
                 x = pb.GetLeft() + fine
                 while x < pb.GetRight():
-                    if piece.Contains(pcbnew.VECTOR2I(x, y)) and covered(top, x, y) and covered(bot, x, y):
+                    if piece.Contains(pcbnew.VECTOR2I(x, y)) and covered(top, x, y) and covered(bot, x, y) and                             not on_silk(x, y):
                         v = pcbnew.PCB_VIA(board)
                         v.SetPosition(pcbnew.VECTOR2I(x, y))
                         v.SetWidth(MM(via))
