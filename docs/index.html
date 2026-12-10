@@ -11,21 +11,26 @@
 <meta property="og:url" content="https://smartdude400.github.io/aipcb/">
 <meta property="og:type" content="website">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#0d0d0e">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2348d08c'/%3E%3Crect x='10' y='10' width='12' height='12' rx='2' fill='none' stroke='%230d0d0e' stroke-width='2.4'/%3E%3Cpath d='M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4' stroke='%230d0d0e' stroke-width='2'/%3E%3C/svg%3E">
+<meta name="theme-color" content="#090b0f">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2334e296'/%3E%3Crect x='10' y='10' width='12' height='12' rx='2' fill='none' stroke='%23090b0f' stroke-width='2.4'/%3E%3Cpath d='M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4' stroke='%23090b0f' stroke-width='2'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #0d0d0e;
-    --panel: #1b1b1d;
-    --panel-2: #232326;
-    --card: #2a2a2e;
-    --border: #343438;
-    --text: #eaeaec;
-    --dim: #a2a2aa;
-    --faint: #6e6e76;
-    --accent: #48d08c;
-    --accent-ink: #0d0d0e;
-    --accent-soft: rgba(72, 208, 140, 0.12);
+    --bg: #090b0f;
+    --panel: #11141a;
+    --panel-2: #181c24;
+    --card: #1f242e;
+    --border: #282e3a;
+    --text: #edf0f5;
+    --dim: #a0a8b8;
+    --faint: #666f80;
+    --accent: #34e296;
+    --cyan: #22d3ee;
+    --violet: #a78bfa;
+    --warn: #fbbd48;
+    --pink: #f472b6;
+    --grad: linear-gradient(100deg, #34e296, #22d3ee);
+    --accent-ink: #06180f;
+    --accent-soft: rgba(52, 226, 150, 0.12);
     --copper: #f2545b;
     --copper-b: #4f8cff;
     --pad: #e0b84f;
@@ -52,7 +57,7 @@
   /* ---------- nav */
   nav {
     position: sticky; top: 0; z-index: 20;
-    background: rgba(13, 13, 14, 0.86);
+    background: rgba(9, 11, 15, 0.82);
     backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
   }
@@ -72,14 +77,25 @@
     font: 600 14.5px var(--sans);
     cursor: pointer; transition: background .15s, border-color .15s, transform .15s;
   }
-  .btn:hover { background: var(--card); border-color: #4a4a50; }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
-  .btn.primary:hover { background: #5ad99a; }
+  .btn:hover { background: var(--card); border-color: #3c465a; transform: translateY(-1px); }
+  .btn.primary {
+    position: relative; overflow: hidden; border: 0; color: var(--accent-ink); background: var(--grad);
+    box-shadow: 0 4px 18px rgba(52, 226, 150, 0.28);
+  }
+  .btn.primary:hover { box-shadow: 0 6px 26px rgba(52, 226, 150, 0.45), 0 0 0 1px rgba(34, 211, 238, 0.4); }
+  .btn.primary::after {
+    content: ""; position: absolute; top: 0; bottom: 0; left: -40%; width: 30%;
+    background: linear-gradient(100deg, transparent, rgba(255,255,255,0.45), transparent);
+    transform: skewX(-20deg); opacity: 0;
+  }
+  .btn.primary:hover::after { opacity: 1; animation: sheen .9s ease; }
+  @keyframes sheen { from { left: -40%; } to { left: 120%; } }
   .btn.small { height: 34px; padding: 0 12px; font-size: 13.5px; }
   .btn svg { width: 17px; height: 17px; }
 
   /* ---------- hero */
-  header.hero { position: relative; overflow: hidden; padding: 88px 0 40px; }
+  header.hero { position: relative; overflow: hidden; padding: 88px 0 40px; isolation: isolate; }
+  #circuit { position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none; }
   header.hero::before {
     content: ""; position: absolute; inset: 0; z-index: -1;
     background-image:
@@ -95,12 +111,18 @@
     border: 1px solid var(--border); background: var(--panel);
     color: var(--dim); font-size: 13px;
   }
-  .eyebrow b { background: var(--accent-soft); color: var(--accent); font-weight: 600; padding: 1px 8px; border-radius: 999px; }
+  .eyebrow b { background: var(--grad); color: var(--accent-ink); font-weight: 650; padding: 1px 8px; border-radius: 999px; }
   h1 {
     margin: 22px 0 0; max-width: 900px;
     font-size: clamp(38px, 5.6vw, 64px); line-height: 1.04; letter-spacing: -0.035em; font-weight: 720;
   }
-  h1 em { font-style: normal; color: var(--accent); }
+  h1 em {
+    font-style: normal; color: var(--accent);
+    background: linear-gradient(100deg, #34e296 0%, #22d3ee 35%, #a78bfa 55%, #22d3ee 75%, #34e296 100%);
+    background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+    animation: shimmer 7s linear infinite;
+  }
+  @keyframes shimmer { from { background-position: 0% 0; } to { background-position: -220% 0; } }
   .lede { max-width: 700px; margin: 22px 0 0; color: var(--dim); font-size: 19px; line-height: 1.55; }
   .cta { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 30px; }
   .cta .btn { height: 46px; padding: 0 20px; font-size: 15.5px; }
@@ -109,7 +131,7 @@
     margin-top: 56px;
     border-radius: 12px; border: 1px solid var(--border);
     background: var(--panel); overflow: hidden;
-    box-shadow: 0 24px 60px rgba(0,0,0,0.45);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.45), 0 0 90px rgba(52, 226, 150, 0.10), 0 0 0 1px rgba(34, 211, 238, 0.08);
   }
   .shot .bar { display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-bottom: 1px solid var(--border); }
   .shot .bar i { width: 11px; height: 11px; border-radius: 50%; background: #3a3a3f; }
@@ -118,11 +140,16 @@
 
   .strip { display: flex; flex-wrap: wrap; gap: 10px 26px; justify-content: center; margin: 34px 0 0; color: var(--dim); font-size: 14.5px; }
   .strip span { display: inline-flex; align-items: center; gap: 9px; }
-  .strip span::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); }
+  .strip span::before { content: ""; width: 7px; height: 7px; border-radius: 2px; background: var(--accent); box-shadow: 0 0 10px currentColor; color: var(--accent); }
+  .strip span:nth-child(2)::before { background: var(--cyan); color: var(--cyan); }
+  .strip span:nth-child(3)::before { background: var(--violet); color: var(--violet); }
+  .strip span:nth-child(4)::before { background: var(--warn); color: var(--warn); }
+  .strip span:nth-child(5)::before { background: var(--pink); color: var(--pink); }
 
   /* ---------- sections */
   section { padding: 96px 0; border-top: 1px solid var(--border); }
-  .kicker { color: var(--accent); font: 600 13px var(--sans); letter-spacing: .08em; text-transform: uppercase; }
+  .kicker { display: inline-block; color: var(--accent); font: 650 13px var(--sans); letter-spacing: .08em; text-transform: uppercase;
+    background: var(--grad); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
   h2 { margin: 10px 0 0; font-size: clamp(30px, 3.6vw, 42px); line-height: 1.1; letter-spacing: -0.025em; font-weight: 700; max-width: 760px; }
   .intro { color: var(--dim); font-size: 18px; max-width: 680px; margin: 16px 0 0; }
 
@@ -134,8 +161,9 @@
   .row p { color: var(--dim); margin: 14px 0 0; font-size: 16.5px; }
   .row ul { margin: 18px 0 0; padding: 0; list-style: none; display: grid; gap: 9px; }
   .row li { display: flex; gap: 10px; color: var(--text); font-size: 15px; }
-  .row li::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 4px; border-radius: 4px; background: var(--accent-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.2l2.6 2.6L12 5.4' fill='none' stroke='%2348d08c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/14px no-repeat; }
-  .frame { border-radius: var(--radius); border: 1px solid var(--border); overflow: hidden; background: var(--panel); box-shadow: 0 16px 40px rgba(0,0,0,0.35); }
+  .row li::before { content: ""; flex: none; width: 16px; height: 16px; margin-top: 4px; border-radius: 4px; background: var(--accent-soft) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.2l2.6 2.6L12 5.4' fill='none' stroke='%2334e296' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/14px no-repeat; }
+  .frame { border-radius: var(--radius); border: 1px solid var(--border); overflow: hidden; background: var(--panel); box-shadow: 0 16px 40px rgba(0,0,0,0.35); transition: transform .3s ease, box-shadow .3s ease, border-color .3s; }
+  .frame:hover { transform: translateY(-3px); border-color: rgba(34, 211, 238, 0.35); box-shadow: 0 22px 50px rgba(0,0,0,0.45), 0 0 40px rgba(34, 211, 238, 0.10); }
   .frame img { width: 100%; cursor: zoom-in; }
   .frame.tall { max-width: 380px; justify-self: center; }
   kbd { font-size: 13px; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); }
@@ -150,10 +178,10 @@
   .step::before {
     counter-increment: step; content: counter(step);
     width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center;
-    background: var(--panel-2); border: 1px solid var(--border); color: var(--accent); font: 600 13px var(--mono);
+    background: var(--grad); border: 0; color: var(--accent-ink); font: 700 13px var(--mono);
   }
   .step:not(:last-child)::after {
-    content: ""; position: absolute; top: 30px; right: -12px; width: 12px; height: 1px; background: var(--border);
+    content: ""; position: absolute; top: 30px; right: -12px; width: 12px; height: 2px; background: var(--grad);
   }
   .step h4 { margin: 4px 0 0; font-size: 16px; }
   .step p { margin: 0; color: var(--dim); font-size: 14px; line-height: 1.5; flex: 1; }
@@ -175,8 +203,12 @@
 
   /* ---------- feature grid */
   .grid { margin-top: 56px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
-  .card { padding: 24px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--border); }
-  .card .ico { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+  .card { --t: var(--accent); padding: 24px; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--border); transition: transform .25s ease, border-color .25s, box-shadow .25s; }
+  .card:hover { transform: translateY(-3px); border-color: color-mix(in srgb, var(--t) 60%, transparent); box-shadow: 0 10px 34px color-mix(in srgb, var(--t) 18%, transparent); }
+  .card:nth-child(6n+2) { --t: var(--cyan); } .card:nth-child(6n+3) { --t: var(--violet); }
+  .card:nth-child(6n+4) { --t: var(--warn); } .card:nth-child(6n+5) { --t: var(--pink); } .card:nth-child(6n+6) { --t: var(--cyan); }
+  .card .ico { width: 34px; height: 34px; border-radius: 8px; display: grid; place-items: center; color: var(--t);
+    background: color-mix(in srgb, var(--t) 14%, transparent); border: 1px solid color-mix(in srgb, var(--t) 35%, transparent); }
   .card .ico svg { width: 18px; height: 18px; }
   .card h4 { margin: 16px 0 0; font-size: 17px; }
   .card p { margin: 8px 0 0; color: var(--dim); font-size: 15px; }
@@ -214,7 +246,10 @@
   /* ---------- entrance */
   .rise { opacity: 0; transform: translateY(14px); transition: opacity .6s ease, transform .6s ease; }
   .rise.in { opacity: 1; transform: none; }
-  @media (prefers-reduced-motion: reduce) { .rise { opacity: 1; transform: none; transition: none; } html { scroll-behavior: auto; } }
+  @media (prefers-reduced-motion: reduce) {
+    .rise { opacity: 1; transform: none; transition: none; } html { scroll-behavior: auto; }
+    h1 em { animation: none; } .btn.primary:hover::after { animation: none; }
+  }
 
   /* ---------- responsive */
   @media (max-width: 1020px) {
@@ -244,7 +279,7 @@
 <nav>
   <div class="wrap">
     <a class="brand" href="#top" aria-label="aipcb home">
-      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#48d08c"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#0d0d0e" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#0d0d0e" stroke-width="2"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34e296"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#lg1)"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#090b0f" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#090b0f" stroke-width="2"/></svg>
       aipcb <span>Studio</span>
     </a>
     <div class="links">
@@ -265,7 +300,8 @@
 
 <header class="hero" id="top">
   <div class="wrap">
-    <div class="eyebrow rise"><b>New</b> aipcb Studio: a live board view with an AI copilot</div>
+    <canvas id="circuit" aria-hidden="true"></canvas>
+    <div class="eyebrow rise"><b>New</b> A new look, current you can watch, and undo for every change</div>
     <h1 class="rise">Design circuit boards in Python. <em>Watch the AI do the work.</em></h1>
     <p class="lede rise">aipcb turns a SKiDL circuit into a routed, checked KiCad board and the files to order it. aipcb Studio shows the board live: select a part, ask the AI to explain or change it, and see every step it takes.</p>
     <div class="cta rise">
@@ -295,7 +331,7 @@
   <div class="wrap">
     <div class="kicker rise">aipcb Studio</div>
     <h2 class="rise">A desktop app for working on a board together with an AI.</h2>
-    <p class="intro rise">Written in Rust. The board, the 3D model, the circuit code and the AI sit in one window, and every action has a button you can always see.</p>
+    <p class="intro rise">Written in Rust. The board, the 3D model, the schematic, the circuit code and the AI sit in one window, and every action has a button you can always see.</p>
 
     <div class="rows">
       <div class="row flip">
@@ -317,11 +353,12 @@
           <p>Ask in the Copilot. While the AI works, each file it reads or edits and each build, route and check shows up live. When it's done, the steps fold into one line you can open again.</p>
           <ul>
             <li>Parts named in a reply become chips that select them on the board</li>
-            <li>Suggested next prompts follow every answer</li>
+            <li>Copy any answer, edit or retry your last message</li>
+            <li>Every conversation is saved per board: reopen it from History</li>
             <li>Stop ends the AI and everything it started, right away</li>
           </ul>
         </div>
-        <div class="frame tall rise"><img src="assets/copilot.webp" width="408" height="1040" loading="lazy" alt="The Copilot panel: a reply about U1, a folded list of tool steps, suggested prompts and the message box"></div>
+        <div class="frame tall rise"><img src="assets/copilot.webp" width="408" height="1090" loading="lazy" alt="The Copilot panel: a reply about U1, a folded list of tool steps, suggested prompts and the message box"></div>
       </div>
 
       <div class="row flip">
@@ -335,6 +372,32 @@
           </ul>
         </div>
         <div class="frame rise"><img src="assets/net.webp" width="1600" height="960" loading="lazy" alt="The +3V3 net highlighted on the PCB with C2 selected and its details in the Inspect panel"></div>
+      </div>
+
+      <div class="row">
+        <div class="text rise">
+          <h3>Watch the current flow</h3>
+          <p>Select a part and current runs along the tracks of its nets, each in its own colour, while corner brackets lock onto it. When Build, Route or Check runs, a scan line sweeps the board, and a finished step bursts with light. Exporting the order files gets confetti.</p>
+          <ul>
+            <li>A living circuit on the Home screen and behind the Copilot</li>
+            <li>Buttons and cards that glow as you point at them</li>
+            <li>Settings &rarr; Appearance turns every animation off</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/flow.webp" width="1600" height="960" loading="lazy" alt="U1 selected on the example board with corner brackets around it, dots flowing along its nets, a scan line crossing the board and a burst of confetti"></div>
+      </div>
+
+      <div class="row flip">
+        <div class="text rise">
+          <h3>Move parts by hand, undo anything</h3>
+          <p>Arrow keys nudge the selection, <kbd>R</kbd> rotates, <kbd>Shift</kbd> <kbd>F</kbd> flips and <kbd>M</kbd> measures. Moving a part removes only the tracks that ran to it, and the design-rule check runs by itself after every change, so the ratsnest is always current.</p>
+          <ul>
+            <li><kbd>Ctrl</kbd> <kbd>Z</kbd> undoes AI runs, routing and edits; press it again to redo</li>
+            <li>After each AI run a note says what changed, with a diff of the circuit</li>
+            <li>Earlier conversations stay one click away</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/history.webp" width="1600" height="960" loading="lazy" alt="The chat history window over the board, listing two earlier conversations with Open and Delete buttons"></div>
       </div>
 
       <div class="row">
@@ -360,7 +423,7 @@
             <li>Models without tool calling still work for chat</li>
           </ul>
         </div>
-        <div class="frame rise"><img src="assets/connect.webp" width="1600" height="960" loading="lazy" alt="The AI connections window: Ollama connected with qwen3-coder and tool calling working, other local servers listed"></div>
+        <div class="frame rise"><img src="assets/connect.webp" width="1600" height="960" loading="lazy" alt="The AI connections window: Claude Code in use, and the local servers Studio looks for listed with their ports"></div>
       </div>
 
       <div class="row">
@@ -376,6 +439,14 @@
       </div>
 
       <div class="row flip">
+        <div class="text rise">
+          <h3>A schematic you can read</h3>
+          <p>Every build draws the schematic as blocks, one per function: the connector, the regulator, the LEDs. Pan and zoom it, jump to a block, and click a part to select it on the board.</p>
+        </div>
+        <div class="frame rise"><img src="assets/schematic.webp" width="1600" height="960" loading="lazy" alt="The Schematic tab with the example board drawn as two blocks: J1 5V IN and U1 AMS1117-3.3"></div>
+      </div>
+
+      <div class="row">
         <div class="text rise">
           <h3>Everything one keystroke away</h3>
           <p>Press <kbd>Ctrl</kbd> <kbd>K</kbd> to run a pipeline step, jump to a part or net, switch AI backend, or just type a question.</p>
@@ -444,7 +515,7 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
       <div class="card rise">
         <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="7"/><path d="M10 6v4.5M10 13.5v.01" stroke-linecap="round"/></svg></div>
         <h4>Checks you can click</h4>
-        <p>Click a DRC issue and the board glides to it with the parts selected. One button asks the AI to fix them all.</p>
+        <p>They rerun by themselves after every change. Click an issue and the board glides to it; one button asks the AI to fix them all.</p>
       </div>
       <div class="card rise">
         <div class="ico"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h14M3 10h14M3 14h9"/></svg></div>
@@ -508,7 +579,7 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
 <footer>
   <div class="wrap">
     <a class="brand" href="#top">
-      <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#48d08c"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#0d0d0e" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#0d0d0e" stroke-width="2"/></svg>
+      <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34e296"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#lg2)"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#090b0f" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#090b0f" stroke-width="2"/></svg>
       aipcb
     </a>
     <span class="grow">Built on SKiDL, KiCad and Freerouting.</span>
@@ -553,6 +624,83 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
   });
   lb.addEventListener('click', function () { lb.classList.remove('open'); });
   document.addEventListener('keydown', function (e) { if (e.key === 'Escape') lb.classList.remove('open'); });
+
+  // A circuit behind the hero: traces with pads and vias, and pulses of light running along them.
+  (function () {
+    var cv = document.getElementById('circuit');
+    if (!cv || !cv.getContext) return;
+    var ctx = cv.getContext('2d'), still = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    var cols = ['#34e296', '#22d3ee', '#a78bfa', '#34e296', '#22d3ee'], traces = [], W = 0, H = 0, dpr = 1;
+    var dirs = [[1,0],[.7071,.7071],[0,1],[-.7071,.7071],[-1,0],[-.7071,-.7071],[0,-1],[.7071,-.7071]];
+    function rng(seed) { return function () { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return ((seed >>> 0) % 100000) / 100000; }; }
+    function build() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      W = cv.clientWidth; H = cv.clientHeight;
+      cv.width = W * dpr; cv.height = H * dpr;
+      var r = rng(20261210), g = 28, n = Math.max(10, Math.min(60, Math.round(W * H / 14000)));
+      traces = [];
+      for (var k = 0; k < n; k++) {
+        var x = Math.floor(r() * W / g) * g, y = Math.floor(r() * H / g) * g;
+        var d = r() < .7 ? (r() < .5 ? 0 : 4) : Math.floor(r() * 8), pts = [[x, y]];
+        for (var s = 0, m = 3 + Math.floor(r() * 4); s < m; s++) {
+          var len = (2 + Math.floor(r() * 6)) * g;
+          x += dirs[d][0] * len; y += dirs[d][1] * len; pts.push([x, y]);
+          d = (d + (r() < .5 ? 1 : 7)) % 8;
+        }
+        var lens = [], total = 0;
+        for (var i = 1; i < pts.length; i++) { var l = Math.hypot(pts[i][0] - pts[i-1][0], pts[i][1] - pts[i-1][1]); lens.push(l); total += l; }
+        traces.push({ pts: pts, lens: lens, total: total, col: cols[k % cols.length], speed: 70 + r() * 110, gap: 300 + r() * 900, off: r() * 2000 });
+      }
+    }
+    function fade(x, y) {
+      var fx = Math.min(x / (W * .1), (W - x) / (W * .1)), fy = Math.min(y / (H * .06), (H - y) / (H * .5));
+      return Math.max(0, Math.min(1, Math.min(fx, fy)));
+    }
+    function at(t, dist) {
+      if (dist < 0 || dist > t.total) return null;
+      var acc = 0;
+      for (var i = 0; i < t.lens.length; i++) {
+        if (dist <= acc + t.lens[i]) { var k = (dist - acc) / (t.lens[i] || 1), a = t.pts[i], b = t.pts[i+1]; return [a[0] + (b[0]-a[0]) * k, a[1] + (b[1]-a[1]) * k]; }
+        acc += t.lens[i];
+      }
+      return null;
+    }
+    function alpha(hex, a) { var v = parseInt(hex.slice(1), 16); return 'rgba(' + (v >> 16) + ',' + ((v >> 8) & 255) + ',' + (v & 255) + ',' + a.toFixed(3) + ')'; }
+    function draw(time) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+      traces.forEach(function (t) {
+        for (var i = 1; i < t.pts.length; i++) {
+          var a = t.pts[i-1], b = t.pts[i], f = fade((a[0]+b[0])/2, (a[1]+b[1])/2);
+          if (f <= 0.01) continue;
+          ctx.strokeStyle = alpha(t.col, .16 * f); ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+        }
+        var p0 = t.pts[0], p1 = t.pts[t.pts.length - 1];
+        ctx.strokeStyle = alpha(t.col, .32 * fade(p0[0], p0[1])); ctx.beginPath(); ctx.arc(p0[0], p0[1], 3.6, 0, 6.283); ctx.stroke();
+        ctx.fillStyle = alpha(t.col, .28 * fade(p1[0], p1[1])); ctx.beginPath(); ctx.arc(p1[0], p1[1], 2.6, 0, 6.283); ctx.fill();
+        if (still) return;
+        var head = (time / 1000 * t.speed + t.off) % (t.total + t.gap);
+        for (var j = 0; j < 16; j++) {
+          var q = at(t, head - j * 5);
+          if (!q) continue;
+          var f2 = fade(q[0], q[1]) * (1 - j / 16);
+          if (j === 0) {
+            ctx.fillStyle = alpha(t.col, .22 * f2); ctx.beginPath(); ctx.arc(q[0], q[1], 8, 0, 6.283); ctx.fill();
+            ctx.fillStyle = 'rgba(255,255,255,' + (.95 * f2).toFixed(3) + ')'; ctx.beginPath(); ctx.arc(q[0], q[1], 2.6, 0, 6.283); ctx.fill();
+          } else {
+            ctx.fillStyle = alpha(t.col, .8 * f2); ctx.beginPath(); ctx.arc(q[0], q[1], 2.2 - j * .08, 0, 6.283); ctx.fill();
+          }
+        }
+      });
+    }
+    var visible = true;
+    if ('IntersectionObserver' in window) new IntersectionObserver(function (es) { visible = es[0].isIntersecting; }).observe(cv);
+    function loop(t) { if (visible && !document.hidden) draw(t); requestAnimationFrame(loop); }
+    build();
+    window.addEventListener('resize', function () { build(); if (still) draw(0); });
+    if (still) draw(0); else requestAnimationFrame(loop);
+  })();
 
   // Fade sections in as they scroll into view.
   var io = 'IntersectionObserver' in window ? new IntersectionObserver(function (es) {

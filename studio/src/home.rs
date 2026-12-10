@@ -84,6 +84,14 @@ enum Act {
     Idea(&'static str),
     OpenUrl(String),
     Explorer(PathBuf),
+    Rename(String),
+    Delete(String),
+}
+
+/// Rename or delete confirmation for a project.
+pub(super) enum ProjectDialog {
+    Rename { from: String, to: String, err: String },
+    Delete { name: String, err: String },
 }
 
 /// The prompt that asks the AI to design a new board from a description.
@@ -149,13 +157,15 @@ impl Studio {
                 self.new_project = Some(np);
             }
             Act::Duplicate(from) => self.home_act(Act::NewDialog(Start::Copy(from))),
+            Act::Rename(name) => self.project_dialog = Some(ProjectDialog::Rename { to: name.clone(), from: name, err: String::new() }),
+            Act::Delete(name) => self.project_dialog = Some(ProjectDialog::Delete { name, err: String::new() }),
             Act::ShowFolder(name) => {
                 let _ = std::process::Command::new("explorer").arg(self.root.join("boards").join(&name)).spawn();
             }
             Act::Kicad(name) => {
                 let pro = model::BoardFiles::new(&self.root, &name).pro;
                 if pro.exists() {
-                    let _ = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(&pro).spawn();
+                    self.open_in_kicad(&pro);
                 } else {
                     self.toast(format!("{name} has no KiCad project yet. Open it and press Build."), theme::WARN);
                 }
@@ -177,6 +187,119 @@ impl Studio {
     }
 
     /// Leave the editor for the Home screen.
+    /// The rename / delete window. Rename moves the circuit, the board folder and its KiCad files; delete moves them to
+    /// the Recycle Bin.
+    pub(super) fn project_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.project_dialog.as_mut() else { return };
+        let mut close = false;
+        let mut run = false;
+        let title = match d {
+            ProjectDialog::Rename { .. } => "Rename project",
+            ProjectDialog::Delete { .. } => "Delete project",
+        };
+        theme::scrim(ctx, "pd_dim");
+        egui::Window::new(RichText::new(title).size(theme::size::SUBHEAD).strong())
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .frame(theme::modal_frame())
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+            ui.set_width(420.0);
+            match d {
+                ProjectDialog::Rename { from, to, err } => {
+                    ui.label(format!("New name for {from} (letters, digits and _):"));
+                    let r = ui.add(egui::TextEdit::singleline(to).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        run = true;
+                    }
+                    ui.label(RichText::new("Renames circuits/<name>.py and boards/<name>/. Close the board in KiCad first.").size(12.0).color(theme::TEXT_DIM));
+                    if !err.is_empty() {
+                        ui.label(RichText::new(err.as_str()).color(theme::ERROR));
+                    }
+                }
+                ProjectDialog::Delete { name, err } => {
+                    ui.label(format!("Move {name} to the Recycle Bin?"));
+                    ui.label(RichText::new(format!("circuits/{name}.py, boards/{name}/ and build/{name}/. You can restore them from the Recycle Bin.")).size(12.0).color(theme::TEXT_DIM));
+                    if !err.is_empty() {
+                        ui.label(RichText::new(err.as_str()).color(theme::ERROR));
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (label, fill) = match d {
+                    ProjectDialog::Rename { .. } => ("Rename", theme::ACCENT),
+                    ProjectDialog::Delete { .. } => ("Move to Recycle Bin", theme::ERROR),
+                };
+                if ui.add(egui::Button::new(RichText::new(label).color(theme::BG).strong()).fill(fill)).clicked() {
+                    run = true;
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            });
+        });
+        if run {
+            let res = match self.project_dialog.as_ref() {
+                Some(ProjectDialog::Rename { from, to, .. }) => {
+                    let (from, to) = (from.clone(), to.trim().to_string());
+                    if from == to {
+                        Ok(None)
+                    } else {
+                        model::rename_project(&self.root, &from, &to).map(|_| Some((from, to)))
+                    }
+                }
+                Some(ProjectDialog::Delete { name, .. }) => {
+                    let name = name.clone();
+                    model::delete_project(&self.root, &name).map(|_| Some((name, String::new())))
+                }
+                None => Ok(None),
+            };
+            match res {
+                Ok(done) => {
+                    close = true;
+                    if let Some((old, new)) = done {
+                        let was_open = self.board == old;
+                        if !new.is_empty() {
+                            crate::chats::rename_board(&old, &new);
+                        }
+                        self.cfg.recent.retain(|r| *r != old);
+                        if !new.is_empty() {
+                            self.cfg.recent.insert(0, new.clone());
+                        }
+                        self.cfg.save();
+                        self.boards = model::list_boards(&self.root);
+                        if was_open {
+                            // the open board is gone or has a new name: reopen it, or show Home
+                            if new.is_empty() {
+                                let next = self.boards.first().cloned().unwrap_or_default();
+                                self.board.clear();
+                                self.switch_board(next);
+                                if self.home.is_none() {
+                                    self.home = Some(Page::Projects);
+                                }
+                            } else {
+                                self.board.clear();
+                                self.switch_board(new.clone());
+                            }
+                        }
+                        self.toast(if new.is_empty() { format!("{old} moved to the Recycle Bin") } else { format!("Renamed {old} to {new}") }, theme::ACCENT);
+                        self.refresh_projects(true);
+                    }
+                }
+                Err(e) => match self.project_dialog.as_mut() {
+                    Some(ProjectDialog::Rename { err, .. }) | Some(ProjectDialog::Delete { err, .. }) => *err = e,
+                    None => {}
+                },
+            }
+        }
+        if close {
+            self.project_dialog = None;
+        }
+    }
+
     pub(super) fn go_home(&mut self, page: Page) {
         self.home = Some(page);
         self.refresh_projects(true);
@@ -229,24 +352,20 @@ impl Studio {
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new("aipcb Studio").size(15.5).strong());
-                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::TEXT_FAINT));
+                ui.label(RichText::new("aipcb Studio").size(theme::size::SUBHEAD).strong());
+                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(theme::size::CAPTION).color(theme::TEXT_FAINT));
             });
         });
         ui.add_space(18.0);
-        let new = egui::Button::new(RichText::new("＋  New project").strong().color(theme::BG))
-            .fill(theme::ACCENT)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(egui::vec2(ui.available_width(), 36.0));
-        if ui.add(new).on_hover_text("Start a blank board, copy one, or describe it to the AI").clicked() {
+        if theme::primary_button_sized(ui, "\u{E710}  New project", true, egui::vec2(ui.available_width(), 36.0)).on_hover_text("Start a blank board, copy one, or describe it to the AI").clicked() {
             acts.push(Act::NewDialog(Start::Blank));
         }
         ui.add_space(14.0);
         for (p, icon, label) in [
-            (Page::Home, "⌂", "Home"),
-            (Page::Projects, "▦", "Projects"),
-            (Page::Templates, "◫", "Templates"),
-            (Page::Settings, "⚙", "Settings"),
+            (Page::Home, "\u{E80F}", "Home"),
+            (Page::Projects, "\u{E8B7}", "Projects"),
+            (Page::Templates, "\u{E8F1}", "Templates"),
+            (Page::Settings, "\u{E713}", "Settings"),
         ] {
             let count = if p == Page::Projects { Some(self.projects.len()) } else { None };
             if nav_item(ui, icon, label, page == p, count) {
@@ -255,9 +374,9 @@ impl Studio {
         }
         if !self.board.is_empty() && self.boards.contains(&self.board) {
             ui.add_space(14.0);
-            ui.label(RichText::new("OPEN").size(10.5).strong().color(theme::TEXT_FAINT));
+            ui.label(theme::section_label("OPEN"));
             ui.add_space(2.0);
-            if nav_item(ui, "▶", &short(&self.board, 22), false, None) {
+            if nav_item(ui, "\u{E72B}", &format!("Back to {}", short(&self.board, 16)), false, None) {
                 acts.push(Act::Open(self.board.clone()));
             }
         }
@@ -269,13 +388,13 @@ impl Studio {
             ui.add_space(space);
         }
         ui.separator();
-        if nav_item(ui, "📁", "Project folder", false, None) {
+        if nav_item(ui, "\u{E838}", "Project folder", false, None) {
             acts.push(Act::Explorer(self.root.clone()));
         }
-        if nav_item(ui, "?", "Documentation", false, None) {
+        if nav_item(ui, "\u{E897}", "Documentation", false, None) {
             acts.push(Act::OpenUrl(SITE.into()));
         }
-        if nav_item(ui, "↗", "GitHub", false, None) {
+        if nav_item(ui, "\u{E8A7}", "GitHub", false, None) {
             acts.push(Act::OpenUrl(format!("https://github.com/{REPO}")));
         }
         ui.add_space(6.0);
@@ -289,7 +408,7 @@ impl Studio {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.label(RichText::new(providers::short(&self.backend_label(), 24)).size(12.0));
-                    ui.label(RichText::new(state).size(11.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(state).size(theme::size::CAPTION).color(theme::TEXT_DIM));
                 });
             })
             .response
@@ -303,11 +422,15 @@ impl Studio {
     // ================================================================== Home
 
     fn page_home(&mut self, ui: &mut egui::Ui, time: f64, acts: &mut Vec<Act>) {
-        ui.label(RichText::new("What do you want to build?").size(30.0).strong());
+        // the living circuit behind the hero: across the whole page width, scrolling with it
+        let clip = ui.clip_rect();
+        let top = ui.min_rect().top();
+        crate::fx::circuit_backdrop(ui.painter(), Rect::from_min_size(egui::pos2(clip.left(), top - 30.0), egui::vec2(clip.width(), 470.0)), time, 3, 0.85);
+        ui.label(crate::fx::shimmer("What do you want to build?", theme::size::DISPLAY, theme::TEXT, theme::ACCENT, time));
         ui.add_space(4.0);
         ui.label(
             RichText::new("Describe a board. The Copilot picks the parts, writes the circuit, places and routes it, and checks it.")
-                .size(15.0)
+                .size(theme::size::SUBHEAD)
                 .color(theme::TEXT_DIM),
         );
         ui.add_space(16.0);
@@ -318,10 +441,10 @@ impl Studio {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             ui.label(RichText::new("Try:").color(theme::TEXT_FAINT));
             for (title, _, prompt) in IDEAS.iter().take(4) {
-                let b = egui::Button::new(RichText::new(*title).size(12.5).color(theme::TEXT_DIM))
+                let b = egui::Button::new(RichText::new(*title).size(theme::size::SMALL).color(theme::TEXT_DIM))
                     .fill(theme::PANEL)
                     .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(14));
+                    .corner_radius(CornerRadius::same(theme::R_LG));
                 if ui.add(b).on_hover_text(*prompt).clicked() {
                     acts.push(Act::Idea(*prompt));
                 }
@@ -331,17 +454,17 @@ impl Studio {
         ui.add_space(30.0);
         // quick actions
         let tiles: [(&str, &str, &str, Act); 4] = [
-            ("＋", "New project", "Blank board, ready for parts", Act::NewDialog(Start::Blank)),
-            ("◫", "From a template", "Copy an example or pick an idea", Act::Page(Page::Templates)),
-            ("▦", "Open project", "All boards in this folder", Act::Page(Page::Projects)),
-            ("📁", "Project folder", "circuits/, boards/ in Explorer", Act::Explorer(self.root.clone())),
+            ("\u{E710}", "New project", "Blank board, ready for parts", Act::NewDialog(Start::Blank)),
+            ("\u{E8F1}", "From a template", "Copy an example or pick an idea", Act::Page(Page::Templates)),
+            ("\u{E8B7}", "Open project", "All boards in this folder", Act::Page(Page::Projects)),
+            ("\u{E838}", "Project folder", "circuits/, boards/ in Explorer", Act::Explorer(self.root.clone())),
         ];
         let gap = 12.0;
         let tw = ((ui.available_width() - gap * 3.0) / 4.0).floor();
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for (icon, title, sub, act) in tiles {
-                if tile(ui, tw, icon, title, sub) {
+            for (k, (icon, title, sub, act)) in tiles.into_iter().enumerate() {
+                if tile(ui, tw, icon, title, sub, TILE_TINTS[k % 4]) {
                     acts.push(act);
                 }
             }
@@ -349,7 +472,7 @@ impl Studio {
 
         ui.add_space(30.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Recent projects").size(18.0).strong());
+            ui.label(RichText::new("Recent projects").size(theme::size::TITLE).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.projects.is_empty() {
                     let b = egui::Button::new(RichText::new(format!("View all {} →", self.projects.len())).color(theme::ACCENT)).frame(false);
@@ -377,7 +500,7 @@ impl Studio {
         egui::Frame::new()
             .fill(theme::PANEL)
             .stroke(Stroke::new(1.0, if self.home_prompt.trim().is_empty() { theme::BORDER } else { with_alpha(theme::ACCENT, 140) }))
-            .corner_radius(CornerRadius::same(14))
+            .corner_radius(CornerRadius::same(theme::R_LG))
             .inner_margin(Margin::symmetric(16, 14))
             .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(90) })
             .show(ui, |ui| {
@@ -398,7 +521,7 @@ impl Studio {
                 let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Name").size(12.5).color(theme::TEXT_DIM));
+                    ui.label(RichText::new("Name").size(theme::size::SMALL).color(theme::TEXT_DIM));
                     let n = egui::TextEdit::singleline(&mut self.home_name).hint_text("my_board").desired_width(190.0).font(egui::TextStyle::Monospace);
                     if ui.add(n).changed() {
                         self.home_name_edited = !self.home_name.is_empty();
@@ -407,12 +530,14 @@ impl Studio {
                     self.backend_picker(ui, time);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let ready = !self.home_prompt.trim().is_empty() && !busy;
-                        let b = egui::Button::new(RichText::new("Create with AI  →").strong().color(theme::BG))
-                            .fill(theme::ACCENT)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(egui::vec2(0.0, 32.0));
-                        let tip = if busy { "The AI is still working on something. Wait or stop it first." } else { "Create the project and let the Copilot design it (Ctrl+Enter)" };
-                        if ui.add_enabled(ready, b).on_hover_text(tip).on_disabled_hover_text(tip).clicked() || (enter && ready) {
+                        let tip = if busy {
+                            "The AI is still working on something. Wait or stop it first."
+                        } else if self.home_prompt.trim().is_empty() {
+                            "Describe the board in the box first"
+                        } else {
+                            "Create the project and let the Copilot design it (Ctrl+Enter)"
+                        };
+                        if theme::primary_button(ui, "\u{F4A5}  Create with AI", ready, 32.0).on_hover_text(tip).on_disabled_hover_text(tip).clicked() || (enter && ready) {
                             acts.push(Act::CreateAi);
                         }
                         ui.label(RichText::new("Ctrl+Enter").size(11.5).color(theme::TEXT_FAINT));
@@ -420,7 +545,7 @@ impl Studio {
                 });
                 if !self.home_error.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(&self.home_error).size(12.5).color(theme::ERROR));
+                    ui.label(RichText::new(&self.home_error).size(theme::size::SMALL).color(theme::ERROR));
                 }
             });
     }
@@ -453,9 +578,7 @@ impl Studio {
             }
         }
         self.open_project(name);
-        self.chat.clear();
-        self.session = None;
-        self.oai_history.clear();
+        self.new_chat();
         self.tab = Tab::Pcb;
         self.pcb_3d = false;
         self.refresh_projects(true);
@@ -510,13 +633,12 @@ impl Studio {
 
     fn page_projects(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Projects").size(26.0).strong());
+            ui.label(RichText::new("Projects").size(theme::size::DISPLAY).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let b = egui::Button::new(RichText::new("＋ New project").strong().color(theme::BG)).fill(theme::ACCENT).corner_radius(CornerRadius::same(8)).min_size(egui::vec2(0.0, 32.0));
-                if ui.add(b).clicked() {
+                if theme::primary_button(ui, "\u{E710}  New project", true, 32.0).clicked() {
                     acts.push(Act::NewDialog(Start::Blank));
                 }
-                let s = egui::TextEdit::singleline(&mut self.project_filter).hint_text("⌕  Search projects").desired_width(240.0);
+                let s = egui::TextEdit::singleline(&mut self.project_filter).hint_text("\u{E721}  Search projects").desired_width(240.0);
                 ui.add(s);
             });
         });
@@ -557,7 +679,7 @@ impl Studio {
     // ================================================================== Templates
 
     fn page_templates(&mut self, ui: &mut egui::Ui, acts: &mut Vec<Act>) {
-        ui.label(RichText::new("Templates").size(26.0).strong());
+        ui.label(RichText::new("Templates").size(theme::size::DISPLAY).strong());
         ui.label(RichText::new("Start from a blank board, copy a project, or let the AI build one of these ideas.").size(14.0).color(theme::TEXT_DIM));
         ui.add_space(18.0);
 
@@ -565,16 +687,20 @@ impl Studio {
         let gap = 12.0;
         let tw = ((ui.available_width() - gap * 3.0) / 4.0).floor();
         let mut starts: Vec<(String, String, String, Act)> =
-            vec![("＋".into(), "Blank board".into(), "An empty outline, ready for parts".into(), Act::NewDialog(Start::Blank))];
-        for p in &self.projects {
-            let sub = if p.title.is_empty() { plural(p.parts, "part") } else { p.title.clone() };
-            starts.push(("⎘".into(), format!("Copy of {}", p.name), sub, Act::Duplicate(p.name.clone())));
+            vec![("\u{E710}".into(), "Blank board".into(), "An empty outline, ready for parts".into(), Act::NewDialog(Start::Blank))];
+        for p in self.projects.iter().filter(|p| p.name.starts_with("example")) {
+            let sub = if p.title.is_empty() { plural(p.parts, "part") } else { strip_name(&p.title, &p.name) };
+            starts.push(("\u{E8C8}".into(), format!("Copy of {}", p.name), sub, Act::Duplicate(p.name.clone())));
+        }
+        if let Some(first) = self.projects.first() {
+            let n = self.projects.len();
+            starts.push(("\u{E8B7}".into(), "Copy a project…".into(), format!("Start from any of your {}", plural(n, "project")), Act::NewDialog(Start::Copy(first.name.clone()))));
         }
         for row in starts.chunks(4) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for (icon, title, sub, act) in row {
-                    if tile(ui, tw, icon, title, sub) {
+                for (k, (icon, title, sub, act)) in row.iter().enumerate() {
+                    if tile(ui, tw, icon, title, sub, TILE_TINTS[k % 4]) {
                         acts.push(match act {
                             Act::NewDialog(s) => Act::NewDialog(s.clone()),
                             Act::Duplicate(n) => Act::Duplicate(n.clone()),
@@ -608,7 +734,7 @@ impl Studio {
     // ================================================================== Settings
 
     fn page_settings(&mut self, ui: &mut egui::Ui, time: f64, acts: &mut Vec<Act>) {
-        ui.label(RichText::new("Settings").size(26.0).strong());
+        ui.label(RichText::new("Settings").size(theme::size::DISPLAY).strong());
         ui.add_space(16.0);
 
         // ---- AI
@@ -618,19 +744,19 @@ impl Studio {
                 ui.add_space(8.0);
                 self.backend_picker(ui, time);
                 ui.add_space(8.0);
-                if ui.button("⚡ Connections…").clicked() {
+                if ui.button("\u{E71B}  Connections…").clicked() {
                     self.show_connections = true;
                     self.conn_sel = self.cfg.active.clone();
                 }
-                if ui.button("⟳ Scan for local servers").clicked() && self.discover_rx.is_none() {
+                if ui.button("\u{E72C}  Scan for local servers").clicked() && self.discover_rx.is_none() {
                     self.discover_rx = Some(providers::discover(self.ctx.clone()));
                 }
             });
             let (c, s) = self.backend_ok();
-            ui.label(RichText::new(format!("{}: {s}", self.backend_label())).size(12.5).color(c));
+            ui.label(RichText::new(format!("{}: {s}", self.backend_label())).size(theme::size::SMALL).color(c));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Compact chat after").color(theme::TEXT_DIM));
+                ui.label(RichText::new("Summarize older messages after").color(theme::TEXT_DIM));
                 let mut k = (self.cfg.compact_tokens / 1000) as u32;
                 let r = ui.add(egui::DragValue::new(&mut k).range(0..=1000).suffix("k tokens").speed(1.0));
                 if r.changed() {
@@ -642,6 +768,15 @@ impl Studio {
                         .size(12.0)
                         .color(theme::TEXT_FAINT),
                 );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Text editor").color(theme::TEXT_DIM));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.cfg.editor).hint_text("automatic: VS Code, Notepad++ or Notepad").desired_width(280.0));
+                if r.lost_focus() {
+                    self.cfg.save();
+                }
+                ui.label(RichText::new("Command for \"Open in editor\"; {file} and {line} are filled in, e.g. code --goto {file}:{line}").size(12.0).color(theme::TEXT_FAINT));
             });
         });
 
@@ -673,7 +808,7 @@ impl Studio {
                     });
                     ui.allocate_ui_with_layout(egui::vec2(150.0, 20.0), left, |ui| {
                         ui.set_min_width(150.0);
-                        ui.add(egui::Label::new(RichText::new(short(&v, 26)).size(12.5).color(c)).truncate());
+                        ui.add(egui::Label::new(RichText::new(short(&v, 26)).size(theme::size::SMALL).color(c)).truncate());
                     });
                     if let Some(buf) = self.tool_edit.get_mut(i) {
                         let te = egui::TextEdit::singleline(buf).hint_text(t.why).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY);
@@ -684,10 +819,10 @@ impl Studio {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let changed = self.tools.iter().zip(&self.tool_edit).any(|(t, e)| t.path != *e);
-                if ui.add_enabled(changed, egui::Button::new("Save paths")).on_hover_text("Write them to aipcb.local.json").clicked() {
+                if ui.add_enabled(changed, egui::Button::new("Save paths")).on_hover_text("Write them to aipcb.local.json").on_disabled_hover_text("Change a path first").clicked() {
                     save = true;
                 }
-                if ui.add_enabled(self.tools_rx.is_none(), egui::Button::new("⟳ Check again")).clicked() {
+                if ui.add_enabled(self.tools_rx.is_none(), egui::Button::new("\u{E72C}  Check again")).clicked() {
                     recheck = true;
                 }
                 if ui.button("Run setup…").on_hover_text("Open setup.cmd: it finds or installs missing tools").clicked() {
@@ -717,6 +852,18 @@ impl Studio {
             }
         }
 
+        // ---- Appearance
+        let mut anim = self.cfg.animations;
+        settings_card(ui, "Appearance", "How lively Studio is.", |ui| {
+            ui.checkbox(&mut anim, "Animations: the circuit backdrop, current flowing along nets, glows, bursts when something finishes");
+            ui.label(RichText::new("Off keeps every screen still and uses less power on battery.").size(theme::size::SMALL).color(theme::TEXT_FAINT));
+        });
+        if anim != self.cfg.animations {
+            self.cfg.animations = anim;
+            crate::fx::set_motion(anim);
+            self.cfg.save();
+        }
+
         // ---- Projects
         let root = self.root.clone();
         let mut home_on_start = self.cfg.home_on_start;
@@ -724,7 +871,7 @@ impl Studio {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Folder").color(theme::TEXT_DIM));
                 ui.add_space(8.0);
-                ui.label(RichText::new(root.display().to_string()).monospace().size(12.5));
+                ui.label(RichText::new(root.display().to_string()).monospace().size(theme::size::SMALL));
                 ui.add_space(8.0);
                 if ui.button("Open").clicked() {
                     acts.push(Act::Explorer(root.clone()));
@@ -892,11 +1039,10 @@ impl Studio {
         let mut open = true;
         let mut cancel = false;
         let mut create = false;
-        let screen = ctx.content_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("np_dim"))).rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+        theme::scrim(ctx, "np_dim");
         let projects: Vec<String> = self.projects.iter().map(|p| p.name.clone()).collect();
         let busy = self.agent.is_some();
-        egui::Window::new(RichText::new("New project").size(17.0).strong())
+        egui::Window::new(RichText::new("New project").size(theme::size::SUBHEAD).strong())
             .id(egui::Id::unique("new_project"))
             .order(egui::Order::Foreground)
             .collapsible(false)
@@ -904,14 +1050,7 @@ impl Studio {
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -30.0))
             .default_width(560.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::PANEL_2)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(20))
-                    .shadow(egui::Shadow { offset: [0, 16], blur: 48, spread: 0, color: Color32::from_black_alpha(200) }),
-            )
+            .frame(theme::modal_frame())
             .show(ctx, |ui| {
                 ui.set_width(560.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -929,7 +1068,7 @@ impl Studio {
                     let b = egui::Button::new(RichText::new(format!("{cur}  ▾")).color(if copying { theme::BG } else { theme::TEXT }))
                         .fill(if copying { theme::ACCENT } else { theme::PANEL })
                         .stroke(Stroke::new(1.0, if copying { theme::ACCENT } else { theme::BORDER }))
-                        .corner_radius(CornerRadius::same(14));
+                        .corner_radius(CornerRadius::same(theme::R_LG));
                     egui::containers::menu::MenuButton::from_button(b).ui(ui, |ui| {
                         if projects.is_empty() {
                             ui.label(RichText::new("No projects yet").color(theme::TEXT_DIM));
@@ -995,13 +1134,12 @@ impl Studio {
                     let ok = !np.name.is_empty() && name_err.is_none() && (np.start != Start::Ai || (!np.desc.trim().is_empty() && !busy));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = match np.start {
-                            Start::Ai => "Create with AI  →",
+                            Start::Ai => "\u{F4A5}  Create with AI",
                             Start::Copy(_) => "Copy project",
                             Start::Blank => "Create project",
                         };
-                        let b = egui::Button::new(RichText::new(label).strong().color(theme::BG)).fill(theme::ACCENT).corner_radius(CornerRadius::same(8)).min_size(egui::vec2(0.0, 34.0));
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && (i.modifiers.ctrl || i.modifiers.command));
-                        if ui.add_enabled(ok, b).clicked() || (enter && ok) {
+                        if theme::primary_button(ui, label, ok, 34.0).clicked() || (enter && ok) {
                             create = true;
                         }
                         if ui.button("Cancel").clicked() {
@@ -1037,7 +1175,8 @@ pub(super) fn logo(ui: &mut egui::Ui, size: f32) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let p = ui.painter();
     let k = size / 32.0;
-    p.rect_filled(r, CornerRadius::same((8.0 * k) as u8), theme::ACCENT);
+    p.add(theme::glow_shape(r, (8.0 * k) as u8, theme::ACCENT, 70));
+    p.add(theme::brand_shape(ui.ctx(), r, (8.0 * k) as u8));
     let chip = Rect::from_min_size(r.min + egui::vec2(10.0 * k, 10.0 * k), egui::vec2(12.0 * k, 12.0 * k));
     p.rect_stroke(chip, CornerRadius::same((2.0 * k) as u8), Stroke::new(2.4 * k, theme::BG), egui::StrokeKind::Middle);
     for y in [13.0, 16.0, 19.0] {
@@ -1051,9 +1190,9 @@ fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, active: bool, count: Opt
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, CornerRadius::same(8), with_alpha(theme::ACCENT, 26));
+        p.rect_filled(rect, CornerRadius::same(theme::R_MD), with_alpha(theme::ACCENT, 26));
     } else if r.hovered() {
-        p.rect_filled(rect, CornerRadius::same(8), theme::HOVER);
+        p.rect_filled(rect, CornerRadius::same(theme::R_MD), theme::HOVER);
     }
     let fg = if active { theme::ACCENT } else { theme::TEXT };
     p.text(egui::pos2(rect.left() + 14.0, rect.center().y), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(14.0), if active { theme::ACCENT } else { theme::TEXT_DIM });
@@ -1075,19 +1214,21 @@ fn hover_outline(ui: &egui::Ui, r: &egui::Response, radius: u8) {
 }
 
 /// Quick-action tile: icon, title, one line under it.
-fn tile(ui: &mut egui::Ui, w: f32, icon: &str, title: &str, sub: &str) -> bool {
+const TILE_TINTS: [Color32; 4] = [theme::ACCENT, theme::VIOLET, theme::SELECT, theme::WARN];
+
+/// Quick-action tile: icon, title, one line under it.
+fn tile(ui: &mut egui::Ui, w: f32, icon: &str, title: &str, sub: &str, tint: Color32) -> bool {
+    let bg = ui.painter().add(egui::Shape::Noop);
     let r = egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::R_LG))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(w - 28.0);
             ui.set_min_height(78.0);
             ui.vertical(|ui| {
-                let (ir, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                ui.painter().rect_filled(ir, CornerRadius::same(8), with_alpha(theme::ACCENT, 30));
-                ui.painter().text(ir.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(15.0), theme::ACCENT);
+                theme::icon_tile(ui, icon, tint, 34.0);
                 ui.add_space(6.0);
                 ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                 ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(theme::TEXT_DIM)).truncate());
@@ -1095,7 +1236,14 @@ fn tile(ui: &mut egui::Ui, w: f32, icon: &str, title: &str, sub: &str) -> bool {
         })
         .response
         .interact(egui::Sense::click());
-    hover_outline(ui, &r, 12);
+    let h = crate::fx::ease(ui.ctx(), egui::Id::unique(("tile", title)), r.hovered(), 0.18);
+    if h > 0.01 {
+        ui.painter().set(bg, theme::glow_shape(r.rect.translate(egui::vec2(0.0, -2.0 * h)), theme::R_LG, tint, (75.0 * h) as u8));
+        ui.painter().rect_stroke(r.rect, CornerRadius::same(theme::R_LG), Stroke::new(1.0, with_alpha(tint, (210.0 * h) as u8)), egui::StrokeKind::Inside);
+    }
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     r.clicked()
 }
 
@@ -1112,17 +1260,17 @@ fn idea_card(ui: &mut egui::Ui, w: f32, title: &str, sub: &str, prompt: &str) ->
     let r = egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::R_LG))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_width(w - 28.0);
             ui.set_min_height(118.0);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("✨").color(theme::ACCENT));
+                    ui.label(RichText::new("\u{F4A5}").color(theme::ACCENT));
                     ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                 });
-                ui.label(RichText::new(sub).size(12.5).color(theme::ACCENT));
+                ui.label(RichText::new(sub).size(theme::size::SMALL).color(theme::ACCENT));
                 ui.add(egui::Label::new(RichText::new(prompt).size(12.0).color(theme::TEXT_DIM)).wrap());
             });
         })
@@ -1136,7 +1284,7 @@ fn choice_chip(ui: &mut egui::Ui, on: bool, label: &str) -> bool {
     let b = egui::Button::new(RichText::new(label).color(if on { theme::BG } else { theme::TEXT }))
         .fill(if on { theme::ACCENT } else { theme::PANEL })
         .stroke(Stroke::new(1.0, if on { theme::ACCENT } else { theme::BORDER }))
-        .corner_radius(CornerRadius::same(14));
+        .corner_radius(CornerRadius::same(theme::R_LG));
     ui.add(b).clicked()
 }
 
@@ -1148,7 +1296,7 @@ fn section_title(ui: &mut egui::Ui, t: &str) {
 fn empty_state(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::R_LG))
         .inner_margin(Margin::symmetric(18, 26))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1164,13 +1312,13 @@ fn settings_card(ui: &mut egui::Ui, title: &str, sub: &str, add: impl FnOnce(&mu
     egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::R_LG))
         .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new(title).size(16.0).strong());
             if !sub.is_empty() {
-                ui.label(RichText::new(sub).size(12.5).color(theme::TEXT_DIM));
+                ui.label(RichText::new(sub).size(theme::size::SMALL).color(theme::TEXT_DIM));
             }
             ui.add_space(10.0);
             add(ui);
@@ -1185,7 +1333,9 @@ fn ago(t: Option<std::time::SystemTime>) -> String {
         0..=59 => "just now".into(),
         60..=3599 => format!("{} min ago", s / 60),
         3600..=86_399 => format!("{} h ago", s / 3600),
-        86_400..=2_591_999 => format!("{} days ago", s / 86_400),
+        86_400..=172_799 => "yesterday".into(),
+        172_800..=2_591_999 => format!("{} days ago", s / 86_400),
+        2_592_000..=5_183_999 => "1 month ago".into(),
         _ => format!("{} months ago", s / 2_592_000),
     }
 }
@@ -1196,7 +1346,7 @@ fn project_card(ui: &mut egui::Ui, w: f32, p: &ProjectInfo, thumb: Option<&(View
     let resp = egui::Frame::new()
         .fill(theme::PANEL)
         .stroke(Stroke::new(1.0, if open { with_alpha(theme::ACCENT, 120) } else { theme::BORDER }))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(theme::R_LG))
         .show(ui, |ui| {
             ui.set_width(w);
             ui.vertical(|ui| {
@@ -1212,20 +1362,30 @@ fn project_card(ui: &mut egui::Ui, w: f32, p: &ProjectInfo, thumb: Option<&(View
             match thumb {
                 Some((v, c)) => paint_board(&painter, tr.shrink(16.0), v, c),
                 None => {
-                    painter.text(tr.center(), egui::Align2::CENTER_CENTER, if p.built { "No board view yet" } else { "Not built yet" }, egui::FontId::proportional(12.5), theme::TEXT_FAINT);
+                    painter.text(tr.center(), egui::Align2::CENTER_CENTER, if p.built { "No board view yet: open it and Build" } else { "Not built yet: open it and press Build" }, egui::FontId::proportional(theme::size::SMALL), theme::TEXT_FAINT);
                 }
             }
             if open {
                 let b = Rect::from_min_size(tr.min + egui::vec2(10.0, 10.0), egui::vec2(46.0, 20.0));
-                painter.rect_filled(b, CornerRadius::same(10), theme::ACCENT);
-                painter.text(b.center(), egui::Align2::CENTER_CENTER, "open", egui::FontId::proportional(11.0), theme::BG);
+                painter.rect_filled(b, CornerRadius::same(10), theme::BG);
+                painter.rect_stroke(b, CornerRadius::same(10), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+                painter.text(b.center(), egui::Align2::CENTER_CENTER, "open", egui::FontId::proportional(11.0), theme::ACCENT);
             }
+
             egui::Frame::new().inner_margin(Margin { left: 14, right: 14, top: 10, bottom: 12 }).show(ui, |ui| {
                 ui.set_width(w - 28.0);
                 ui.spacing_mut().item_spacing.y = 3.0;
-                ui.add(egui::Label::new(RichText::new(&p.name).strong().size(14.5)).truncate());
-                let title = if p.title.is_empty() { "No description".to_string() } else { p.title.clone() };
-                ui.add(egui::Label::new(RichText::new(title).size(12.5).color(theme::TEXT_DIM)).truncate());
+                ui.horizontal(|ui| {
+                    // every card action, always visible (the same as the right-click menu)
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.menu_button(RichText::new("⋯").size(theme::size::SUBHEAD), |ui| card_menu(ui, p, acts)).response.on_hover_text("Rename, duplicate, delete…");
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(&p.name).strong().size(theme::size::SUBHEAD)).truncate());
+                        });
+                    });
+                });
+                let title = if p.title.is_empty() { "No description".to_string() } else { strip_name(&p.title, &p.name).replace("->", "→") };
+                ui.add(egui::Label::new(RichText::new(title).size(theme::size::SMALL).color(theme::TEXT_DIM)).truncate());
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1237,13 +1397,17 @@ fn project_card(ui: &mut egui::Ui, w: f32, p: &ProjectInfo, thumb: Option<&(View
                     ui.add(egui::Label::new(RichText::new(meta.join(" · ")).size(11.5).color(theme::TEXT_FAINT)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (txt, c) = match p.drc {
-                            _ if p.erc_errors > 0 => (format!("ERC {}", p.erc_errors), theme::ERROR),
-                            Some((0, 0, 0)) => ("DRC ok".to_string(), theme::ACCENT),
-                            Some((e, _, _)) if e > 0 => (format!("{e} errors"), theme::ERROR),
-                            Some((_, wn, u)) => (format!("{} to check", wn + u), theme::WARN),
-                            None => ("not checked".to_string(), theme::TEXT_FAINT),
+                            _ if p.erc_errors > 0 => (format!("✖ ERC {}", plural(p.erc_errors, "error")), theme::ERROR),
+                            Some((0, 0, 0)) => ("✓ DRC ok".to_string(), theme::ACCENT),
+                            Some((e, _, _)) if e > 0 => (format!("✖ DRC {}", plural(e, "error")), theme::ERROR),
+                            Some((_, wn, u)) => (format!("⚠ DRC {}", wn + u), theme::WARN),
+                            None => ("DRC not run".to_string(), theme::TEXT_FAINT),
                         };
-                        ui.label(RichText::new(txt).size(11.5).color(c));
+                        let tip = match p.drc {
+                            Some((e, wn, u)) => format!("Last design-rule check: {}, {}, {u} unrouted. ERC: {}.", plural(e, "error"), plural(wn, "warning"), plural(p.erc_errors, "error")),
+                            None => "No design-rule check yet: open the project and press Check".to_string(),
+                        };
+                        ui.label(RichText::new(txt).size(11.5).color(c)).on_hover_text(tip);
                     });
                 });
             });
@@ -1256,20 +1420,29 @@ fn project_card(ui: &mut egui::Ui, w: f32, p: &ProjectInfo, thumb: Option<&(View
     if resp.clicked() {
         acts.push(Act::Open(p.name.clone()));
     }
-    resp.context_menu(|ui| {
-        if ui.button("Open").clicked() {
-            acts.push(Act::Open(p.name.clone()));
-        }
-        if ui.button("Open in KiCad ↗").clicked() {
-            acts.push(Act::Kicad(p.name.clone()));
-        }
-        if ui.button("Duplicate…").clicked() {
-            acts.push(Act::Duplicate(p.name.clone()));
-        }
-        if ui.button("Show in folder").clicked() {
-            acts.push(Act::ShowFolder(p.name.clone()));
-        }
-    });
+    resp.context_menu(|ui| card_menu(ui, p, acts));
+}
+
+fn card_menu(ui: &mut egui::Ui, p: &ProjectInfo, acts: &mut Vec<Act>) {
+    if ui.button("\u{E950}  Open").clicked() {
+        acts.push(Act::Open(p.name.clone()));
+    }
+    if ui.button("\u{E8A7}  Open in KiCad").clicked() {
+        acts.push(Act::Kicad(p.name.clone()));
+    }
+    if ui.button("\u{E8C8}  Duplicate…").clicked() {
+        acts.push(Act::Duplicate(p.name.clone()));
+    }
+    if ui.button("\u{E70F}  Rename…").clicked() {
+        acts.push(Act::Rename(p.name.clone()));
+    }
+    if ui.button("\u{E838}  Show in folder").clicked() {
+        acts.push(Act::ShowFolder(p.name.clone()));
+    }
+    ui.separator();
+    if ui.button(RichText::new("\u{E74D}  Move to Recycle Bin…").color(theme::ERROR)).clicked() {
+        acts.push(Act::Delete(p.name.clone()));
+    }
 }
 
 fn fill_tess(painter: &egui::Painter, t: &Tess, f: &impl Fn(model::P) -> egui::Pos2, color: Color32) {
@@ -1380,4 +1553,13 @@ fn detect_tools(kicad_home: &std::path::Path, claude: Option<PathBuf>) -> Vec<To
         required: false,
     });
     out
+}
+
+/// "ben: ESP32-S3 dev board" → "ESP32-S3 dev board" on the card that already says "ben".
+fn strip_name(title: &str, name: &str) -> String {
+    let t = title.trim();
+    match t.split_once(':') {
+        Some((head, rest)) if head.trim().eq_ignore_ascii_case(name) => rest.trim().to_string(),
+        _ => t.to_string(),
+    }
 }

@@ -69,7 +69,12 @@ fn entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         o.push_str(&rest[..i]);
         rest = &rest[i..];
-        let end = rest[..rest.len().min(10)].find(';');
+        // an entity name is ASCII: look for ';' in the next 10 bytes without cutting a character in two
+        let mut lim = rest.len().min(10);
+        while !rest.is_char_boundary(lim) {
+            lim -= 1;
+        }
+        let end = rest[..lim].find(';');
         let Some(end) = end else {
             o.push('&');
             rest = &rest[1..];
@@ -274,6 +279,13 @@ mod tests {
         assert_eq!(encode("AMS1117 3.3&x"), "AMS1117+3.3%26x");
         assert_eq!(decode("100%"), "100%");
     }
+
+    #[test]
+    fn entities_next_to_multibyte_text() {
+        // a search snippet had "& " followed by "•" within 10 bytes: the entity scan cut the bullet in two
+        assert_eq!(super::entities("R & D •••• x"), "R & D •••• x");
+        assert_eq!(super::entities("a&amp;b&deg;•"), "a&b°•");
+    }
 }
 
 #[cfg(test)]
@@ -288,3 +300,4 @@ mod live {
         println!("{p}");
     }
 }
+

@@ -23,6 +23,13 @@ pub enum AgentEvent {
     Stderr(String),
     /// Conversation so far (OpenAI-compatible backends keep history in the app).
     History(Vec<Value>),
+    /// Real token counts of the last request, from the server (prompt includes system prompt, tools and history).
+    Usage { prompt: usize, completion: usize },
+    /// The model's context window in tokens, when the server says.
+    Window(usize),
+    /// Generation speed: tokens per second while writing (live estimate) or for a finished reply (`exact` when the
+    /// server or CLI reported the token count).
+    Speed { tps: f32, tokens: usize, secs: f32, exact: bool, done: bool },
     /// Shown in the activity line while running (e.g. "Compacting the conversation…").
     Status(String),
     /// A note for the chat (e.g. "Conversation compacted: 31k -> 7k tokens").
@@ -94,7 +101,20 @@ nets wide tracks the autorouter follows; POURS = [{\"net\": \"GND\", \"layers\":
 (stitch adds GND vias after routing). Size high-current paths with NETCLASSES or POURS instead of scripting tracks, \
 then autoroute (--clean to start over). BOARD holes are drilled mounting holes (MH1..). \
 The full keys are in the docstring of tools/build.py. The user can undo your last change with one button, but \
-still change only what was asked.";
+still change only what was asked. \
+EDITING THE BOARD: never write Python/pcbnew scripts or edit the .kicad_pcb text to inspect or change the board. Use \
+uv run tools/edit.py <board> info [REF..] (positions, sizes, pad nets), move REF X Y [ROT] [top|bottom], nudge REF DX DY, \
+rotate REF DEG, flip REF, lock/unlock REF, align x|y REF.., distribute x|y REF.., unroute NET|REF, or --json '[ops]' \
+for several at once. It saves the board and keeps PLACEMENT in the circuit file in step. Moving a part removes its \
+tracks, so run autoroute afterwards, then check. Parts, values, footprints and connections still change in \
+circuits/<board>.py (then build). \
+SCHEMATIC: group the schematic into readable blocks with SCHEMATIC = {\"groups\": {\"USB-C\": \"J1 R1 R2\", \
+\"Servo outputs\": \"J1? R2?\"}, \"columns\": [[\"USB-C\"], [\"MCU\"]]} in the circuit file (refs or globs; \
+the rest is grouped automatically). Name blocks by function when you design a board. \
+FAB: fab.py leaves parts without an LCSC number (or dnp=True) out of the BOM and CPL: say which ones the user must \
+solder. Silkscreen and label text must be at least 0.8 mm. If JLCPCB's placement preview shows a part turned, add \
+ROTATIONS = {\"U3\": 180, \"SOT-23*\": 180} (degrees added in the CPL, by ref or footprint glob). check.py --strict \
+also refuses unconnected pins from the ERC: connect them or tie them to NC.";
 
 /// Locate a Claude Code executable that can run headless with the user's own login.
 pub fn find_claude() -> Option<PathBuf> {
@@ -140,6 +160,7 @@ pub fn start(
     root: &Path,
     prompt: &str,
     resume: Option<&str>,
+    effort: Option<&str>,
     ctx: egui::Context,
 ) -> std::io::Result<AgentRun> {
     let mut cmd = if claude.extension().is_some_and(|e| e == "cmd") {
@@ -155,10 +176,13 @@ pub fn start(
         .arg("-p")
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         .args(["--permission-mode", "acceptEdits"])
-        .args(["--allowedTools", "Bash(uv run *)", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch"])
+        .args(["--allowedTools", "Bash(uv run tools/*)", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch"])
         .args(["--append-system-prompt", SYSTEM_PROMPT]);
     if let Some(id) = resume {
         cmd.args(["--resume", id]);
+    }
+    if let Some(e) = effort.filter(|e| !e.is_empty()) {
+        cmd.args(["--effort", e]); // low, medium, high, xhigh, max
     }
     cmd.env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::piped())
@@ -301,6 +325,12 @@ fn parse(v: &Value, tx: &Sender<AgentEvent>) {
             }
         }
         "result" => {
+            // output tokens over the time spent in the API: Claude's speed for this request
+            let toks = v["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize;
+            let api_s = v.get("duration_api_ms").and_then(|c| c.as_u64()).unwrap_or(0) as f32 / 1000.0;
+            if toks > 0 && api_s > 0.2 {
+                let _ = tx.send(AgentEvent::Speed { tps: toks as f32 / api_s, tokens: toks, secs: api_s, exact: true, done: true });
+            }
             let _ = tx.send(AgentEvent::Done {
                 result: s(v, "result"),
                 is_error: v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false),
@@ -344,6 +374,10 @@ pub fn describe_tool(name: &str, input: &Value) -> (String, String) {
                 "Finding parts"
             } else if cmd.contains("tools/footprint.py") {
                 "Checking footprint"
+            } else if cmd.contains("tools/edit.py") && cmd.contains(" info") {
+                "Reading the board"
+            } else if cmd.contains("tools/edit.py") {
+                "Editing the board"
             } else {
                 "Running command"
             };

@@ -163,8 +163,20 @@ def export(board, name, out_path):
             if not pcbnew.IsCopperLayer(layer):
                 continue
             filled = z.GetFilledPolysList(layer) if z.IsFilled() else None
+            polys, holes = [], []
+            if filled:
+                # KiCad stores fills "fractured": holes joined to the outline by zero-width bridges, which show as
+                # thin lines when drawn translucent. Unfracture into outlines with holes instead.
+                ps = pcbnew.SHAPE_POLY_SET(filled)
+                try:
+                    ps.Unfracture()
+                except Exception:  # noqa: BLE001  (older API: keep the fractured shape)
+                    pass
+                for i in range(ps.OutlineCount()):
+                    polys.append(chain_pts(ps.Outline(i)))
+                    holes.append([chain_pts(ps.Hole(i, j)) for j in range(ps.HoleCount(i))])
             zones.append({"layer": side_of(layer), "net": z.GetNetname(), "name": z.GetZoneName(),
-                          "polys": poly_set(filled) if filled else [],
+                          "polys": polys, "holes": holes,
                           "outline": poly_set(z.Outline())[0] if z.Outline().OutlineCount() else []})
 
     board_graphics = []

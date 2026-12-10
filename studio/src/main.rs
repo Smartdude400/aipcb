@@ -3,7 +3,10 @@
 mod agent;
 mod app;
 mod canvas;
+mod fx;
+mod chats;
 mod jobs;
+mod launch;
 mod model;
 mod oai_agent;
 mod providers;
@@ -78,6 +81,11 @@ fn main() -> eframe::Result<()> {
         .with_title("aipcb Studio")
         .with_inner_size(size)
         .with_min_inner_size([1280.0, 760.0]);
+    // AIPCB_HIDDEN=1: open far off-screen, without a taskbar button and without taking focus, so automated test
+    // runs (screenshots, AI tasks) don't disturb the user. The window still renders, so AIPCB_SCREENSHOT works.
+    if std::env::var_os("AIPCB_HIDDEN").is_some() {
+        viewport = viewport.with_position([-32000.0, -32000.0]).with_taskbar(false).with_active(false);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
     }

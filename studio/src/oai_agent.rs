@@ -31,8 +31,8 @@ pub fn system_prompt(root: &Path, board: &str, tools: bool) -> String {
          (exact text replacement), then run_pipeline build (args \"--place\" if you changed PLACEMENT), then run_pipeline \
          check. Use autoroute when routing is needed. Never invent tool results; call the tool. When the user only asks \
          to explain or review, do not modify files. For a new board, write_file circuits/<name>.py, then run_pipeline \
-         build with board set to <name> and args \"--place\". In this app the uv run tools/parts.py and footprint.py \
-         commands are the find_parts and check_footprint tools; use web_search and fetch_url for datasheets, pinouts, \
+         build with board set to <name> and args \"--place\". In this app the uv run tools/parts.py, footprint.py and \
+         edit.py commands are the find_parts, check_footprint, board_query and edit_board tools; use web_search and fetch_url for datasheets, pinouts, \
          LCSC numbers and package dimensions."
     } else {
         "This endpoint has no tool calling, so you cannot read or change files. Answer from the [aipcb context] and \
@@ -64,6 +64,10 @@ fn tool_specs() -> Value {
           json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
         f("board_info", "Parts (value, footprint, LCSC, pin to net), nets, ERC and DRC results of the current board.",
           json!({}), &[]),
+        f("board_query", "Parts on the current board: position (mm from the board's top-left corner, like PLACEMENT), rotation, side, size, locked, and the net on each pad. Give refs to see only some parts. Use this instead of reading the .kicad_pcb.",
+          json!({"refs": {"type": "array", "items": {"type": "string"}}}), &[]),
+        f("edit_board", "Move, rotate, flip, lock, align or distribute parts and remove tracks, by reference. Saves the board and updates PLACEMENT in the circuit file. Ops: {\"op\":\"place\",\"ref\":\"C2\",\"at\":[x,y]} or \"by\":[dx,dy], \"rot\":deg (absolute), \"turn\":deg (relative), \"side\":\"top\"|\"bottom\", \"lock\":true|false; {\"op\":\"flip\",\"ref\":\"J2\"} (other side); {\"op\":\"align\",\"refs\":[...],\"axis\":\"x\"|\"y\"}; {\"op\":\"distribute\",\"refs\":[...],\"axis\":\"x\"|\"y\"}; {\"op\":\"unroute\",\"nets\":[...],\"refs\":[...]}. Moving a part removes its tracks: run_pipeline autoroute afterwards. Never write scripts to edit the board.",
+          json!({"ops": {"type": "array", "items": {"type": "object"}}}), &["ops"]),
         f("find_parts", "Search the parts libraries. command: search (KiCad symbols and footprints matching all words), symbols, footprints, pins (query = Lib:Symbol; lists pin numbers and names to connect by), lcsc (JLCPCB/LCSC stock, price, basic or extended), import (query = LCSC number like C6186; adds its symbol, footprint and 3D model to libs/).",
           json!({"command": {"type": "string", "enum": ["search", "symbols", "footprints", "pins", "lcsc", "import"]}, "query": {"type": "string"}}), &["command", "query"]),
         f("check_footprint", "Load a footprint (e.g. a custom one in libs/footprints/<Lib>.pretty), list its pads and size, warn about problems and render a preview. Use after writing or editing a .kicad_mod.",
@@ -86,7 +90,24 @@ pub struct Request {
     pub compact_tokens: usize,
     /// Only compact the history now (the Compact button); no prompt is sent.
     pub compact_only: bool,
+    /// Thinking level: "" (the model's default), "off", "low", "medium" or "high".
+    pub thinking: String,
 }
+
+/// Request fields for a thinking level. Local servers switch Qwen/DeepSeek-style thinking with
+/// chat_template_kwargs.enable_thinking (llama.cpp, vLLM, LM Studio) or "think" (Ollama); cloud APIs take
+/// reasoning_effort. A server that rejects them gets the request again without them.
+pub fn thinking_fields(level: &str, local: bool) -> Vec<(&'static str, Value)> {
+    match (level, local) {
+        ("", _) => vec![],
+        ("off", true) => vec![("chat_template_kwargs", json!({"enable_thinking": false})), ("think", json!(false))],
+        ("off", false) => vec![],
+        (l, true) => vec![("chat_template_kwargs", json!({"enable_thinking": true})), ("think", json!(true)), ("reasoning_effort", json!(l))],
+        (l, false) => vec![("reasoning_effort", json!(l))],
+    }
+}
+
+const OPTIONAL_FIELDS: [&str; 5] = ["stream_options", "chat_template_kwargs", "think", "reasoning_effort", "reasoning"];
 
 pub fn start(req: Request, ctx: egui::Context) -> AgentRun {
     let (tx, rx) = channel();
@@ -173,9 +194,17 @@ fn run(
 ) -> (String, bool, usize, Vec<Value>) {
     let mut messages = vec![json!({"role": "system", "content": system_prompt(&req.root, &req.board, req.tools)})];
     messages.extend(req.history.iter().cloned());
+    // The limit covers the whole request: system prompt and tool definitions too, not only the chat history.
+    let window = model_window(req);
+    if let Some(w) = window {
+        out.send(AgentEvent::Window(w));
+    }
+    let overhead = overhead_estimate(&req.root, &req.board, req.tools);
+    let mut ratio = 1.0f64; // real tokens / estimated tokens, measured from the server's usage reports
+    let hist_limit = |total: usize, ratio: f64| ((total as f64 / ratio) as usize).saturating_sub(overhead).max(2000);
     if req.compact_only {
-        let limit = if req.compact_tokens == 0 { DEFAULT_COMPACT } else { req.compact_tokens };
-        let note = compact(&mut messages, limit, true, req, out);
+        let total = effective_limit(if req.compact_tokens == 0 { DEFAULT_COMPACT } else { req.compact_tokens }, window);
+        let note = compact(&mut messages, hist_limit(total, ratio), true, req, out);
         let msg = note.unwrap_or_else(|| "The conversation is already short; nothing to compact.".into());
         return (msg, false, 0, strip_system(messages));
     }
@@ -197,7 +226,8 @@ fn run(
             return ("Stopped".into(), true, turn, strip_system(messages));
         }
         if req.compact_tokens > 0 {
-            if let Some(note) = compact(&mut messages, req.compact_tokens, false, req, out) {
+            let total = effective_limit(req.compact_tokens, window);
+            if let Some(note) = compact(&mut messages, hist_limit(total, ratio), false, req, out) {
                 out.send(AgentEvent::Note(note));
             }
         }
@@ -207,16 +237,41 @@ fn run(
         if req.tools {
             body["tools"] = tool_specs();
         }
-        let mut r = http.post(&providers::url(&req.ep.base_url, "chat/completions")).header("Content-Type", "application/json").header("Accept", "text/event-stream");
-        if !key.is_empty() {
-            r = r.header("Authorization", &format!("Bearer {key}"));
-        }
-        let resp = match r.send(serde_json::to_vec(&body).unwrap()) {
-            Ok(r) => r,
-            Err(e) => return (format!("Request failed: {e}"), true, turn, strip_system(messages)),
+        // ask for real token counts and set the thinking level; a server that rejects these optional fields gets
+        // the request again without them
+        let mut want_usage = true;
+        let (status, mut reader) = loop {
+            if want_usage {
+                body["stream_options"] = json!({"include_usage": true});
+                for (k, v) in thinking_fields(&req.thinking, req.ep.is_local()) {
+                    body[k] = v;
+                }
+            } else if let Some(o) = body.as_object_mut() {
+                for k in OPTIONAL_FIELDS {
+                    o.remove(k);
+                }
+            }
+            let mut r = http.post(&providers::url(&req.ep.base_url, "chat/completions")).header("Content-Type", "application/json").header("Accept", "text/event-stream");
+            if !key.is_empty() {
+                r = r.header("Authorization", &format!("Bearer {key}"));
+            }
+            let resp = match r.send(serde_json::to_vec(&body).unwrap()) {
+                Ok(r) => r,
+                Err(e) => return (format!("Request failed: {e}"), true, turn, strip_system(messages)),
+            };
+            let status = resp.status().as_u16();
+            let mut reader = resp.into_body().into_reader();
+            if status == 400 && want_usage {
+                let mut s = String::new();
+                let _ = reader.read_to_string(&mut s);
+                if OPTIONAL_FIELDS.iter().any(|k| s.contains(k)) || s.contains("include_usage") || s.contains("enable_thinking") || s.contains("Unrecognized") || s.contains("unknown field") || s.contains("Extra inputs") {
+                    want_usage = false;
+                    continue;
+                }
+                break (status, Box::new(std::io::Cursor::new(s.into_bytes())) as Box<dyn Read + Send>);
+            }
+            break (status, Box::new(reader) as Box<dyn Read + Send>);
         };
-        let status = resp.status().as_u16();
-        let mut reader = resp.into_body().into_reader();
         if status >= 400 {
             let mut s = String::new();
             let _ = reader.read_to_string(&mut s);
@@ -228,23 +283,33 @@ fn run(
         }
 
         let mut stream = Stream::default();
-        let mut buf = BufReader::new(reader);
-        let mut line = String::new();
+        let mut usage: Option<(usize, usize)> = None;
+        // Lines are read on their own thread, so the loop below can stop waiting: a server may keep the stream
+        // open after the last chunk, and the usage report comes just after the finish chunk (or never).
+        let lines = read_lines(reader);
+        let mut finished_at: Option<Instant> = None;
         let mut raw = String::new(); // for servers that ignore stream=true
+        let mut stream_error: Option<String> = None; // an {"error": ...} event in the stream (the server failed mid-answer)
         log.line(turn, &format!("request sent, HTTP {status}"));
         let end = loop {
             if cancel.load(Ordering::SeqCst) {
                 break "cancelled";
             }
-            line.clear();
-            match buf.read_line(&mut line) {
-                Ok(0) => break "stream closed",
-                Ok(_) => {}
-                Err(e) => {
+            if finished_at.is_some_and(|t| usage.is_some() || !want_usage || t.elapsed() > Duration::from_secs(2)) {
+                break "finish_reason"; // the message is complete, even if the server keeps the stream open
+            }
+            let line = match lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(l)) => l,
+                Ok(Err(e)) => {
+                    if finished_at.is_some() {
+                        break "finish_reason";
+                    }
                     out.send(AgentEvent::Stderr(format!("stream error: {e}")));
                     break "stream error";
                 }
-            }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break if finished_at.is_some() { "finish_reason" } else { "stream closed" },
+            };
             let l = line.trim();
             if !l.is_empty() {
                 log.line(turn, l);
@@ -254,12 +319,25 @@ fn run(
                 if data == "[DONE]" {
                     break "[DONE]";
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(data) {
-                    if let Some(err) = v.get("error") {
+                let parsed = serde_json::from_str::<Value>(data);
+                if parsed.is_err() && data.contains("\"error\"") {
+                    // e.g. an error message with raw line breaks, which isn't valid JSON: keep its text
+                    let m = data.split("\"message\"").nth(1).map(|r| r.trim_start_matches([':', ' ', '"'])).unwrap_or(data);
+                    stream_error = Some(m.trim_end_matches(['}', '"', ' ']).to_string());
+                }
+                if let Ok(v) = parsed {
+                    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                         out.send(AgentEvent::Stderr(err.to_string()));
+                        stream_error = Some(err.get("message").and_then(|m| m.as_str()).map(String::from).unwrap_or(err.to_string()));
                     }
-                    if stream.chunk(&v, out) {
-                        break "finish_reason"; // the message is complete, even if the server keeps the stream open
+                    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                        let p = u["prompt_tokens"].as_u64().unwrap_or(0) as usize;
+                        if p > 0 {
+                            usage = Some((p, u["completion_tokens"].as_u64().unwrap_or(0) as usize));
+                        }
+                    }
+                    if stream.chunk(&v, out) && finished_at.is_none() {
+                        finished_at = Some(Instant::now());
                     }
                 }
             } else if !l.is_empty() && !l.starts_with(':') && !l.starts_with("event:") {
@@ -273,6 +351,27 @@ fn run(
             }
         }
         stream.flush(out);
+        if let Some(e) = stream_error.filter(|_| stream.text.trim().is_empty() && stream.calls.is_empty()) {
+            let msg = format!("{} failed while answering: {}", req.ep.name, providers::short(&e, 400));
+            out.send(AgentEvent::Text { msg_id: msg_id.clone(), text: format!("⚠ {msg}") });
+            return (msg, true, turn, strip_system(messages));
+        }
+        // this reply's speed: from the first generated token to the end of the stream
+        if let Some(first) = stream.first_token {
+            let secs = first.elapsed().as_secs_f32().max(0.05);
+            let (toks, exact) = match usage {
+                Some((_, c)) if c > 0 => (c, true),
+                _ => (chars_to_tokens(stream.gen_chars), false),
+            };
+            if toks > 0 {
+                out.send(AgentEvent::Speed { tps: toks as f32 / secs, tokens: toks, secs, exact, done: true });
+            }
+        }
+        if let Some((p, c)) = usage {
+            let est = overhead + estimate_tokens(&messages);
+            ratio = (p as f64 / est.max(1) as f64).clamp(0.3, 3.0);
+            out.send(AgentEvent::Usage { prompt: p, completion: c });
+        }
         let visible = strip_think(&stream.text);
         if !visible.trim().is_empty() {
             last_text = visible.clone();
@@ -295,7 +394,12 @@ fn run(
             let args: Value = serde_json::from_str(&c.args).unwrap_or(json!({}));
             let (ui_name, ui_input) = ui_view(&c.name, &args, &req.board);
             out.send(AgentEvent::ToolUse { id: c.id.clone(), name: ui_name, input: ui_input });
-            let (output, is_error) = execute(&c.name, &args, &req.root, &req.board, &existing, cancel, child);
+            // a bug inside one tool must not end the whole run (and lose its history): report it as that tool's error
+            let (output, is_error) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&c.name, &args, &req.root, &req.board, &existing, cancel, child)))
+                .unwrap_or_else(|p| {
+                    let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+                    (format!("Error: the {} tool failed inside Studio ({why}). Try different arguments or another tool.", c.name), true)
+                });
             out.send(AgentEvent::ToolResult { id: c.id.clone(), output: output.clone(), is_error });
             messages.push(json!({"role": "tool", "tool_call_id": c.id, "content": clip(&output, 12000)}));
         }
@@ -312,9 +416,68 @@ fn run(
 
 pub const DEFAULT_COMPACT: usize = 24_000;
 
-/// Rough token count of the conversation (about 4 characters per token, the same for every model).
+/// Rough token count of the chat history without the system prompt. About 3.3 characters per token: closer than
+/// 4 for JSON, code and part numbers. Runs correct it with the server's real counts (see `ratio` in `run`).
 pub fn estimate_tokens(m: &[Value]) -> usize {
-    m.iter().filter(|v| v["role"] != "system").map(|v| v.to_string().len()).sum::<usize>() / 4
+    chars_to_tokens(m.iter().filter(|v| v["role"] != "system").map(|v| v.to_string().len()).sum())
+}
+
+/// Read a response body line by line on a thread. Ends with Err on a read error, or just stops at the end.
+fn read_lines(reader: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<std::io::Result<String>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut buf = BufReader::new(reader);
+        loop {
+            let mut line = String::new();
+            match buf.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(line)).is_err() {
+                        break; // the run moved on
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn chars_to_tokens(n: usize) -> usize {
+    (n as f64 / 3.3).ceil() as usize
+}
+
+/// Tokens every request carries besides the history: the system prompt (with CLAUDE.md) and the tool definitions.
+pub fn overhead_estimate(root: &Path, board: &str, tools: bool) -> usize {
+    let sys = json!({"role": "system", "content": system_prompt(root, board, tools)}).to_string().len();
+    chars_to_tokens(sys + if tools { tool_specs().to_string().len() } else { 0 })
+}
+
+/// The compaction limit, kept below 85 % of the model's window when the server reports one.
+pub fn effective_limit(limit: usize, window: Option<usize>) -> usize {
+    match window {
+        Some(w) if w > 0 => limit.min(w * 85 / 100),
+        _ => limit,
+    }
+}
+
+/// The model's context window from GET /models (llama.cpp, vLLM, LM Studio, OpenRouter and others report it).
+fn model_window(req: &Request) -> Option<usize> {
+    let ag = providers::agent(Some(Duration::from_secs(4)));
+    let v = providers::get_json(&ag, &providers::url(&req.ep.base_url, "models"), &req.ep.key()).ok()?;
+    let arr = v.get("data").or_else(|| v.get("models"))?.as_array()?;
+    let m = arr.iter().find(|m| m["id"].as_str().or(m["name"].as_str()).is_some_and(|i| i.trim_start_matches("models/") == req.ep.model))?;
+    let n = |x: &Value| x.as_u64().filter(|n| *n >= 512).map(|n| n as usize);
+    n(&m["meta"]["n_ctx"])
+        .or_else(|| n(&m["max_model_len"]))
+        .or_else(|| n(&m["context_length"]))
+        .or_else(|| n(&m["max_context_length"]))
+        .or_else(|| n(&m["context_window"]))
+        .or_else(|| n(&m["limit"]["context"]))
+        .or_else(|| n(&m["meta"]["n_ctx_train"]))
 }
 
 const SUMMARY_PROMPT: &str = "You compress a conversation between a user and an AI that designs printed circuit boards \
@@ -455,20 +618,42 @@ struct Stream {
     text: String,
     emitted: usize, // bytes of visible text already sent
     calls: Vec<Call>,
+    finished: bool, // a finish_reason arrived
+    /// Characters generated (text, reasoning, tool arguments): estimates tokens/s while streaming.
+    gen_chars: usize,
+    first_token: Option<Instant>,
+    last_speed: Option<Instant>,
 }
 
 impl Stream {
     /// Returns true when this chunk ends the message.
     fn chunk(&mut self, v: &Value, out: &Out) -> bool {
-        let Some(ch) = v["choices"].get(0) else { return false };
+        let Some(ch) = v["choices"].get(0) else { return self.finished };
         let done = ch.get("finish_reason").is_some_and(|f| !f.is_null());
+        self.finished |= done;
         let d = &ch["delta"];
-        if d.get("reasoning_content").or(d.get("reasoning")).and_then(|r| r.as_str()).is_some_and(|r| !r.is_empty()) {
+        let before = self.gen_chars;
+        if let Some(r) = d.get("reasoning_content").or(d.get("reasoning")).and_then(|r| r.as_str()).filter(|r| !r.is_empty()) {
+            self.gen_chars += r.len();
             out.send(AgentEvent::ThinkingDelta);
         }
         if let Some(t) = d.get("content").and_then(|c| c.as_str()) {
+            self.gen_chars += t.len();
             self.text.push_str(t);
             self.emit(out);
+        }
+        if let Some(tcs) = d.get("tool_calls").and_then(|t| t.as_array()) {
+            self.gen_chars += tcs.iter().map(|tc| tc["function"]["arguments"].as_str().map(str::len).unwrap_or(0)).sum::<usize>();
+        }
+        if self.gen_chars > before {
+            let now = Instant::now();
+            let first = *self.first_token.get_or_insert(now);
+            if self.last_speed.is_none_or(|t| t.elapsed().as_millis() > 700) && now.duration_since(first).as_secs_f32() > 0.5 {
+                self.last_speed = Some(now);
+                let secs = now.duration_since(first).as_secs_f32();
+                let toks = chars_to_tokens(self.gen_chars);
+                out.send(AgentEvent::Speed { tps: toks as f32 / secs, tokens: toks, secs, exact: false, done: false });
+            }
         }
         if let Some(tcs) = d.get("tool_calls").and_then(|t| t.as_array()) {
             for tc in tcs {
@@ -585,6 +770,8 @@ fn ui_view(name: &str, a: &Value, board: &str) -> (String, Value) {
         }
         "board_info" => ("BoardInfo".into(), json!({"board": board})),
         "find_parts" => ("Bash".into(), json!({"command": format!("uv run tools/parts.py {} {}", s("command"), s("query"))})),
+        "board_query" => ("BoardInfo".into(), json!({"board": board})),
+        "edit_board" => ("Bash".into(), json!({"command": format!("uv run tools/edit.py {board} --json {}", a.get("ops").map(|o| o.to_string()).unwrap_or_default())})),
         "check_footprint" => ("Bash".into(), json!({"command": format!("uv run tools/footprint.py check {}", s("footprint"))})),
         "web_search" => ("WebSearch".into(), json!({"query": s("query")})),
         "fetch_url" => ("WebFetch".into(), json!({"url": s("url")})),
@@ -594,7 +781,7 @@ fn ui_view(name: &str, a: &Value, board: &str) -> (String, Value) {
 
 // ------------------------------------------------------------------------------------------ tools
 
-const SKIP_DIRS: &[&str] = &[".venv", ".git", "target", "__pycache__", "render", "fab", "node_modules", "3d"];
+const SKIP_DIRS: &[&str] = &[".venv", ".git", "target", "__pycache__", "render", "fab", "node_modules", "3d", "history", "_index", "groups"];
 
 fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
     let p = p.trim().replace('\\', "/");
@@ -624,7 +811,13 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, existing: &[String],
     let r: Result<String, String> = (|| match name {
         "read_file" => {
             let p = resolve(root, &s("path"))?;
-            let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", s("path")))?;
+            let text = std::fs::read_to_string(&p).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    format!("{} is not a text file (images and PDFs can't be read here). For the layout use board_query; for checks run_pipeline check.", s("path"))
+                } else {
+                    format!("{}: {e}", s("path"))
+                }
+            })?;
             let off = a.get("offset").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize;
             let lim = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(800) as usize;
             let lines: Vec<String> = text.lines().enumerate().skip(off - 1).take(lim).map(|(i, l)| format!("{:>4}| {l}", i + 1)).collect();
@@ -686,7 +879,9 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, existing: &[String],
             let mut hits = Vec::new();
             walk(&dir, &mut |p| {
                 let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-                if ["py", "md", "txt", "json", "kicad_sym", "kicad_mod", "toml", "csv"].contains(&ext.as_str()) {
+                // view.json and the schematic index are machine data (board_query reads the board better)
+                let machine = p.file_name().is_some_and(|n| n == "view.json" || n == "index.json");
+                if !machine && ["py", "md", "txt", "json", "kicad_sym", "kicad_mod", "toml", "csv"].contains(&ext.as_str()) {
                     if let Ok(t) = std::fs::read_to_string(p) {
                         for (i, l) in t.lines().enumerate() {
                             if l.to_lowercase().contains(&q) {
@@ -727,6 +922,23 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, existing: &[String],
             run_uv(root, &format!("tools/{step}.py"), &all, cancel, child)
         }
         "board_info" => Ok(board_info(root, board)),
+        "board_query" => {
+            let mut args = vec![board.to_string(), "info".to_string()];
+            for r in a.get("refs").and_then(|r| r.as_array()).into_iter().flatten().filter_map(|r| r.as_str()) {
+                if !r.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    return Err(format!("Not a reference: {r}"));
+                }
+                args.push(r.to_string());
+            }
+            run_uv(root, "tools/edit.py", &args, cancel, child)
+        }
+        "edit_board" => {
+            let ops = a.get("ops").cloned().unwrap_or(Value::Null);
+            if !ops.is_array() {
+                return Err("ops must be a list of operations".into());
+            }
+            run_uv(root, "tools/edit.py", &[board.to_string(), "--json".to_string(), ops.to_string()], cancel, child)
+        }
         "find_parts" => {
             let cmd = s("command");
             if !["search", "symbols", "footprints", "pins", "lcsc", "import"].contains(&cmd.as_str()) {
