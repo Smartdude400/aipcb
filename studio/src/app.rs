@@ -147,6 +147,9 @@ pub struct Studio {
     kicad_py: PathBuf,
     kicad_cli: PathBuf,
 
+    /// The window's normal (not maximized) size and whether it is maximized, saved when Studio closes.
+    win: Option<crate::providers::WindowState>,
+
     // AI backends
     cfg: Config,
     discovered: Vec<Found>,
@@ -364,6 +367,7 @@ impl Studio {
             project_filter: String::new(),
             tools: Vec::new(),
             tools_rx: None,
+            win: None,
             tool_edit: Vec::new(),
             restart_needed: false,
             update: home::Update::Idle,
@@ -395,15 +399,44 @@ impl Studio {
             Ok("checks") => s.right_tab = RightTab::Checks,
             _ => {}
         }
+        // Studio crashed last time: say so once, with where the details are
+        if let Some(dir) = providers::config_path().parent() {
+            let marker = dir.join("crashed");
+            if let Ok(what) = std::fs::read_to_string(&marker) {
+                let _ = std::fs::remove_file(&marker);
+                let first = what.lines().last().unwrap_or("").chars().take(160).collect::<String>();
+                s.chat.push(ChatItem::Note {
+                    text: format!(
+                        "Studio closed unexpectedly last time ({first}). The details are in {}. Please attach that file when you report the problem on GitHub.",
+                        dir.join("crash.log").display()
+                    ),
+                    color: theme::WARN,
+                });
+            }
+        }
         if let Ok(id) = std::env::var("AIPCB_LAB") {
             s.lab.selected = id;
             s.tab = Tab::Lab;
+            s.lab.sim.mode = labsim::LabMode::Parts;
+        }
+        // AIPCB_SIM=1: the Lab's Simulate mode, started right away (the screenshot waits a few seconds into the run)
+        if std::env::var_os("AIPCB_SIM").is_some() {
+            s.tab = Tab::Lab;
+            s.lab.sim.mode = labsim::LabMode::Simulate;
+            s.lab.sim.autorun = true;
+            s.lab.sim.hooked = true;
+        }
+        if let Ok(t) = std::env::var("AIPCB_SIM_ASK") {
+            s.tab = Tab::Lab;
+            s.lab.sim.mode = labsim::LabMode::Simulate;
+            s.lab.sim.ask_hook = Some(t);
+            s.lab.sim.hooked = true;
         }
         // AIPCB_LAB_SET=led:vs=5,r=47 : simulate that bench of the selected part with these values (test hook)
         if let Ok(spec) = std::env::var("AIPCB_LAB_SET") {
             s.lab.hook = lab::parse_hook(&spec);
         }
-        let editor_hook = ["AIPCB_LAB", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_UNDO", "AIPCB_HISTORY"]
+        let editor_hook = ["AIPCB_LAB", "AIPCB_SIM", "AIPCB_SIM_ASK", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_UNDO", "AIPCB_HISTORY"]
             .iter()
             .any(|k| std::env::var_os(k).is_some());
         match std::env::var("AIPCB_HOME").as_deref() {
@@ -776,7 +809,21 @@ impl Studio {
             let bad: Vec<&str> = b.checks.iter().filter(|c| c.status == "fail" || c.status == "warn").map(|c| c.what.as_str()).take(6).collect();
             s += &format!("part checks: {} errors, {} warnings{}\n", b.count("fail"), b.count("warn"), if bad.is_empty() { String::new() } else { format!(": {}", bad.join("; ")) });
         }
-        if self.tab == Tab::Lab && !self.lab.selected.is_empty() {
+        let fw = self.root.join("firmware").join(&self.board).join("main.py");
+        match self.sim_engine() {
+            (labsim::Engine::Firmware, mcu) => s += &format!(
+                "firmware: {} MicroPython on {mcu}{} (tools/firmware.py {} pins | check)\n",
+                format_args!("firmware/{}/main.py", self.board),
+                if fw.exists() { "" } else { ", not written yet" },
+                self.board
+            ),
+            (_, _) if self.tab == Tab::Lab => s += &format!("simulation: no MicroPython chip, the circuit is simulated (tools/circuitsim.py {})\n", self.board),
+            _ => {}
+        }
+        if self.tab == Tab::Lab && self.lab.sim.mode == labsim::LabMode::Simulate {
+            s += &self.sim_context();
+        }
+        if self.tab == Tab::Lab && self.lab.sim.mode == labsim::LabMode::Parts && !self.lab.selected.is_empty() {
             s += &format!("open in the Parts Lab: {} (tools/partlab.py run {})\n", self.lab.selected, self.lab.selected);
         }
         let others: Vec<&str> = self.boards.iter().filter(|b| **b != self.board).map(|b| b.as_str()).collect();
@@ -1719,7 +1766,29 @@ fn tool_icon(title: &str) -> &'static str {
 // ------------------------------------------------------------------ UI
 
 impl eframe::App for Studio {
+    /// Closing: stop the AI, the simulation and the read-only jobs (board-writing jobs finish on their own) and
+    /// remember the window size.
+    fn on_exit(&mut self) {
+        if let Some(a) = self.agent.take() {
+            a.stop();
+        }
+        self.sim_stop();
+        jobs::stop_on_exit();
+        let test_run = ["AIPCB_HIDDEN", "AIPCB_SIZE", "AIPCB_SCREENSHOT"].iter().any(|k| std::env::var_os(k).is_some());
+        if let (Some(w), false) = (self.win, test_run) {
+            // reload first: another Studio window may have saved settings since this one started
+            let mut cfg = Config::load();
+            cfg.window = Some(w);
+            cfg.save();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let (inner, maximized) = ui.ctx().input(|i| (i.viewport().inner_rect, i.viewport().maximized.unwrap_or(false)));
+        let normal = if maximized { self.win.map(|w| w.size) } else { inner.map(|r| [r.width(), r.height()]) };
+        if let Some(size) = normal.filter(|s| s[0] >= 200.0 && s[1] >= 200.0) {
+            self.win = Some(crate::providers::WindowState { size, maximized });
+        }
         self.pump_agent();
         self.pump_jobs();
         self.lab_pump();
@@ -1808,6 +1877,9 @@ impl eframe::App for Studio {
         fx::draw_bursts(ui.ctx(), &mut self.bursts, time);
 
         self.frame_no += 1;
+        if self.frame_no == 10 && std::env::var_os("AIPCB_PANIC").is_some() {
+            panic!("AIPCB_PANIC test hook");
+        }
         if let Some(path) = self.screenshot.clone() {
             if self.shot_done.load(std::sync::atomic::Ordering::SeqCst) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1851,6 +1923,8 @@ mod dialogs;
 mod home;
 #[path = "lab.rs"]
 mod lab;
+#[path = "labsim.rs"]
+mod labsim;
 
 #[cfg(test)]
 mod md_tests {

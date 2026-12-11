@@ -66,7 +66,33 @@ fn load_local_config(root: &std::path::Path) {
     }
 }
 
+/// Panics go to crash.log next to the config (newest first, kept short). A panic on the main thread closes Studio,
+/// so it also leaves a "crashed" marker: the next start says what happened and where the log is.
+fn install_crash_log() {
+    let dir = providers::config_path().parent().map(|p| p.to_path_buf()).unwrap_or_else(std::env::temp_dir);
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let entry = format!(
+            "=== aipcb Studio {} panicked (thread {thread}, unix time {when})\n{info}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            std::backtrace::Backtrace::force_capture()
+        );
+        let _ = std::fs::create_dir_all(&dir);
+        let log = dir.join("crash.log");
+        let old = std::fs::read_to_string(&log).unwrap_or_default();
+        let keep: String = old.chars().take(200_000).collect();
+        let _ = std::fs::write(&log, format!("{entry}\n{keep}"));
+        if thread == "main" {
+            let _ = std::fs::write(dir.join("crashed"), format!("{info}"));
+        }
+        default(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
+    install_crash_log();
     let root = find_project_root();
     load_local_config(&root);
     // AIPCB_SIZE=WxH sets the start size (for testing layouts).
@@ -76,11 +102,15 @@ fn main() -> eframe::Result<()> {
             let (w, h) = s.split_once('x')?;
             Some([w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?])
         })
-        .unwrap_or([1600.0, 960.0]);
+        .ok_or(());
+    // otherwise the size (and maximized state) Studio had when it last closed
+    let saved = providers::Config::load().window.filter(|_| size.is_err() && std::env::var_os("AIPCB_HIDDEN").is_none());
+    let size = size.unwrap_or_else(|_| saved.map(|w| [w.size[0].clamp(1280.0, 7680.0), w.size[1].clamp(760.0, 4320.0)]).unwrap_or([1600.0, 960.0]));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("aipcb Studio")
         .with_inner_size(size)
-        .with_min_inner_size([1280.0, 760.0]);
+        .with_min_inner_size([1280.0, 760.0])
+        .with_maximized(saved.is_some_and(|w| w.maximized));
     // AIPCB_HIDDEN=1: open far off-screen, without a taskbar button and without taking focus, so automated test
     // runs (screenshots, AI tasks) don't disturb the user. The window still renders, so AIPCB_SCREENSHOT works.
     if std::env::var_os("AIPCB_HIDDEN").is_some() {

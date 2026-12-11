@@ -141,6 +141,15 @@ pub struct Config {
     pub thinking: std::collections::BTreeMap<String, String>,
     /// Motion: the living backdrops, current flow, bursts and hover easing (Settings → Appearance).
     pub animations: bool,
+    /// The window as it was when Studio last closed (size in points; position isn't kept: a monitor may be gone).
+    pub window: Option<WindowState>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
+#[serde(default)]
+pub struct WindowState {
+    pub size: [f32; 2],
+    pub maximized: bool,
 }
 
 impl Default for Config {
@@ -155,6 +164,7 @@ impl Default for Config {
             editor: String::new(),
             thinking: Default::default(),
             animations: true,
+            window: None,
         }
     }
 }

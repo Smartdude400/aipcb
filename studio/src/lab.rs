@@ -202,6 +202,8 @@ pub(super) struct LabState {
     last_poll: Option<Instant>,
     /// Test hook AIPCB_LAB_SET: a bench run to start once the selected part has loaded.
     pub hook: Option<BenchRef>,
+    /// Simulate mode: firmware or circuit simulation of the whole board (labsim.rs).
+    pub sim: super::labsim::SimState,
 }
 
 /// "led:vs=5,r=47" -> BenchRef { kind: led, params: {vs: 5, r: 47} }.
@@ -334,6 +336,7 @@ impl Studio {
 
     /// Reads the running partlab.py's output; when it ends, loads what it wrote.
     pub(super) fn lab_pump(&mut self) {
+        self.sim_pump();
         if self.lab.last_poll.is_none_or(|t| t.elapsed().as_secs_f32() > 1.0) {
             self.lab.last_poll = Some(Instant::now());
             self.lab_poll_board();
@@ -479,7 +482,7 @@ impl Studio {
 
     /// Nothing running or about to run (the screenshot hook waits for this).
     pub(super) fn lab_idle(&self) -> bool {
-        self.lab.running.is_none() && self.lab.queued.is_none() && (self.lab.hook.is_none() || self.tab != Tab::Lab)
+        self.lab.running.is_none() && self.lab.queued.is_none() && (self.lab.hook.is_none() || self.tab != Tab::Lab) && self.sim_settled()
     }
 
     fn lab_busy(&self) -> bool {
@@ -487,8 +490,41 @@ impl Studio {
     }
 
     pub(super) fn lab_view(&mut self, ui: &mut egui::Ui, time: f64) {
+        use super::labsim::LabMode;
+        let all = ui.max_rect();
+        let bar = Rect::from_min_size(all.min, egui::vec2(all.width(), 40.0));
+        ui.painter().rect_filled(bar, CornerRadius::ZERO, theme::PANEL);
+        ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, theme::BORDER));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(egui::vec2(12.0, 6.0))).layout(Layout::left_to_right(Align::Center)), |ui| {
+            for (m, glyph, label, tip) in [
+                (LabMode::Simulate, icon::PLAY, "Simulate", "Run the board: firmware on the microcontroller, or the circuit itself with ngspice"),
+                (LabMode::Parts, icon::PARTS, "Part tests", "Test single parts: library checks and simulated benches"),
+            ] {
+                let on = self.lab.sim.mode == m;
+                let b = egui::Button::new(RichText::new(format!("{glyph}  {label}")).size(theme::size::BODY).color(if on { theme::TEXT } else { theme::TEXT_DIM }).strong())
+                    .fill(if on { with_alpha(theme::ACCENT, 34) } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0, if on { with_alpha(theme::ACCENT, 140) } else { Color32::TRANSPARENT }))
+                    .corner_radius(CornerRadius::same(theme::R_SM))
+                    .min_size(egui::vec2(124.0, 28.0));
+                if ui.add(b).on_hover_text(tip).clicked() {
+                    self.lab.sim.mode = m;
+                }
+            }
+            ui.add_space(10.0);
+            let (eng, mcu) = self.sim_engine();
+            let what = match (self.lab.sim.mode, eng) {
+                (LabMode::Simulate, super::labsim::Engine::Firmware) => format!("{} · {mcu} runs your MicroPython; its pins drive the board's real parts", self.board),
+                (LabMode::Simulate, _) => format!("{} · the whole circuit in ngspice: what happens when you plug it in", self.board),
+                _ => "37 popular parts: symbols, footprints, datasheet pins, stock and SPICE benches".to_string(),
+            };
+            ui.label(RichText::new(what).size(theme::size::SMALL).color(theme::TEXT_FAINT));
+        });
+        let full = Rect::from_min_max(egui::pos2(all.left(), bar.bottom()), all.max);
+        if self.lab.sim.mode == LabMode::Simulate {
+            self.sim_view(ui, full, time);
+            return;
+        }
         self.lab_refresh();
-        let full = ui.max_rect();
         let list_w = if full.width() > 900.0 { 250.0 } else { 214.0 };
         let list = Rect::from_min_size(full.min, egui::vec2(list_w, full.height()));
         let main = Rect::from_min_max(egui::pos2(list.right() + 1.0, full.top()), full.max);
@@ -823,6 +859,7 @@ impl Studio {
     fn lab_open_bench(&mut self, pid: &str, br: &BenchRef) {
         self.lab.selected = pid.to_string();
         self.tab = Tab::Lab;
+        self.lab.sim.mode = super::labsim::LabMode::Parts;
         let Some(res) = self.lab.results.get(pid).cloned() else {
             // not loaded yet: load the stored result first, then apply
             if let Some(r) = load::<PartResult>(&self.lab_dir().join("parts").join(format!("{pid}.json"))) {

@@ -1367,6 +1367,7 @@ impl Studio {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(egui::Button::new(RichText::new("Open Parts Lab").size(theme::size::SMALL))).on_hover_text("Every check with its simulated values (Ctrl+5)").clicked() {
                     self.lab.selected = "_board".into();
+                    self.lab.sim.mode = super::labsim::LabMode::Parts;
                     self.tab = Tab::Lab;
                 }
             });
@@ -1748,7 +1749,8 @@ impl Studio {
                                 ("Shift F", "Flip the selection to the other side"),
                                 ("Ctrl Z", "Undo the last change (again: redo)"),
                                 ("Ctrl K", "Command palette: commands, parts, nets"),
-                                ("Ctrl 1 … 5", "Schematic · Code · PCB · 3D · Parts Lab"),
+                                ("Ctrl 1 … 5", "Schematic · Code · PCB · 3D · Lab"),
+                                ("Ctrl Enter · Ctrl S", "Lab: run the firmware · save it"),
                                 ("Esc", "Clear the selection"),
                                 ("Enter", "Send to the Copilot (Shift+Enter: new line)"),
                             ] {

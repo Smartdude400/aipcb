@@ -21,6 +21,10 @@ live: select a part, ask the AI to explain or change it, and see every step it t
   aipcb Studio is already built (`bin\aipcb-studio.exe`), so you don't need Rust.
 - **From source:** `git clone https://github.com/Smartdude400/aipcb.git`, `cd aipcb`, `.\setup.cmd`.
 
+The exe is not code-signed yet, so the first time you start it from a downloaded zip Windows may show "Windows
+protected your PC". Click **More info**, then **Run anyway**. The zip's SHA-256 is in `SHA256SUMS.txt` on the release
+page if you want to check the download.
+
 Setup looks for uv, KiCad 10, Freerouting CLI 2.6.0 and Claude Code, and for Rust if it has to build Studio. For each
 one it can't find, it asks whether to install it, use a copy you already have (you type its path), or skip it.
 Downloads come from each project's official source. Files from GitHub releases are checked against their published
@@ -91,6 +95,19 @@ Example: `.\setup.cmd -KicadPath "D:\KiCad\10.0" -FreeroutingPath "D:\Tools\free
   fly to it. Click a part to select it. Views (top right): Iso/Top/Bottom/Front/Side. Parts, X-ray, Spin and Explode
   at the top left. The model is re-exported from KiCad when the board changes. "Photo renders" shows KiCad's
   ray-traced pictures.
+- **Current view** (bolt button in the view bar, or I): how current really flows through the copper of each supply
+  rail. A density map over the pours, tracks coloured by what they carry, particles moving the way the current flows,
+  the voltage each part really gets and hot spots that run warm (IPC-2221). Hover any copper for amps, A/mm² and
+  temperature rise. The Checks tab lists each rail, its drop and regulator heat.
+- **Lab → Simulate** (Ctrl+5): run the board before you build it. With an RP2040, RP2350, ESP32 or STM32 it runs
+  MicroPython from `firmware/<board>/main.py` on a simulated chip whose pins drive your real parts: LEDs glow, WS2812s
+  show their colours, servos turn, OLEDs draw, buttons can be clicked and a logic analyser shows every pin. Type what
+  the firmware should do and press **Write it**: the AI writes it, tests it in the simulator and runs it. **Flash to
+  board** copies it to a real board over USB. Boards without such a chip (a 555 blinker, a 4017 chaser) are simulated
+  as circuits with ngspice: press **Power on** and watch each LED blink as bright as its current.
+- **Lab → Part tests:** 37 popular parts (microcontrollers, displays, LEDs, regulators, sensors, USB-C...) with
+  library tests and simulated benches you can change and run again. The same datasheet rules check the parts on your
+  board, in the Checks tab.
 - **Ctrl+K:** command palette. Run pipeline steps, open another project, start a new one, go Home or to Settings,
   jump to a part or net, switch AI backend, or type a question.
 - **Right-click** a part on the PCB or in 3D: explain, change, review, zoom, show in the other view.
@@ -126,6 +143,12 @@ uv run tools/parts.py search usb c receptacle   # KiCad symbols and footprints
 uv run tools/parts.py pins Regulator_Linear:AMS1117-3.3
 uv run tools/parts.py lcsc AMS1117-3.3          # JLCPCB stock and price
 uv run tools/footprint.py check MyParts:MyFootprint
+uv run tools/power.py <board>                   # current in the copper: IR drop, heating, regulator loss
+uv run tools/partlab.py board <board>           # datasheet rules for the known parts on the board
+uv run tools/firmware.py <board> pins           # what each GPIO drives
+uv run tools/firmware.py <board> check --press SW1@1.5   # run firmware/<board>/main.py in simulated time
+uv run tools/firmware.py <board> flash          # copy it to a MicroPython board on USB
+uv run tools/circuitsim.py <board> --seconds 6  # simulate a board without a microcontroller
 ```
 
 ### Board shape, silkscreen and labels
@@ -147,3 +170,14 @@ Raise the version in `studio/Cargo.toml` and `pyproject.toml`, add a `## <versio
 [`CHANGELOG.md`](CHANGELOG.md), commit and push. Then run `.\tools\release.ps1` to build the files in `build\release\`
 (the project zip with `bin\aipcb-studio.exe`, the exe on its own and `SHA256SUMS.txt`), and
 `.\tools\release.ps1 -Publish` to create the GitHub release with them.
+
+## Problems and uninstalling
+- **Studio crashed?** It writes the details to `%APPDATA%\aipcb-studio\crash.log` and says so the next time it
+  starts. Please attach that file to an [issue](https://github.com/Smartdude400/aipcb/issues).
+- **Uninstall:** run `.\setup.cmd -RemoveShortcuts` to remove the Start menu and desktop shortcuts, then delete the
+  aipcb folder (keep `circuits\`, `boards\` and `firmware\` if you want your projects). Studio's settings and chat
+  history are in `%APPDATA%\aipcb-studio`. KiCad, uv, Freerouting and Claude Code stay installed; remove them in
+  Windows Settings → Apps if you don't need them.
+
+## License
+[MIT](LICENSE). KiCad, SKiDL, ngspice, Freerouting and MicroPython are separate projects with their own licences.

@@ -27,7 +27,7 @@ $exe = Join-Path $root "studio\target\release\aipcb-studio.exe"
 
 function Remove-Copy {
     Remove-Item (Join-Path $root "circuits\$Name.py") -ErrorAction SilentlyContinue
-    foreach ($d in @("boards\$Name", "build\$Name")) {
+    foreach ($d in @("boards\$Name", "build\$Name", "firmware\$Name")) {
         $p = Join-Path $root $d
         if (Test-Path $p) { Remove-Item $p -Recurse -Force }
     }
@@ -92,6 +92,7 @@ $shots = [ordered]@{
     "pcb_select"  = @{ AIPCB_HOME = "off"; AIPCB_SELECT = $Select }
     "pcb_net"     = @{ AIPCB_HOME = "off"; AIPCB_NET = $Net }
     "pcb_current" = @{ AIPCB_HOME = "off"; AIPCB_CURRENT = "1"; AIPCB_RIGHT = "checks" }
+    "lab_sim"     = @{ AIPCB_HOME = "off"; AIPCB_SIM = "1" }
     "lab_part"    = @{ AIPCB_HOME = "off"; AIPCB_LAB = "ssd1306_i2c" }
     "lab_board"   = @{ AIPCB_HOME = "off"; AIPCB_LAB = "_board" }
     "chat"        = @{ AIPCB_HOME = "off"; AIPCB_DEMO_CHAT = "1" }
@@ -104,7 +105,7 @@ $shots = [ordered]@{
     "history"     = @{ AIPCB_HOME = "off"; AIPCB_HISTORY = "1" }
     "connections" = @{ AIPCB_HOME = "off"; AIPCB_CONNECT = "1" }
 }
-$hooks = @("AIPCB_HOME", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_CURRENT", "AIPCB_LAB", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_PALETTE", "AIPCB_DEMO_CHAT",
+$hooks = @("AIPCB_HOME", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_CURRENT", "AIPCB_LAB", "AIPCB_SIM", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_PALETTE", "AIPCB_DEMO_CHAT",
     "AIPCB_HISTORY", "AIPCB_CONNECT", "AIPCB_ASK", "AIPCB_RUN", "AIPCB_UNDO", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_CREATE", "AIPCB_ENDPOINT")
 $md = @("# Studio screenshots", "", "Board: $Name (copy of $From). Window sizes: $($Sizes -join ', ').", "")
 foreach ($size in $Sizes) {

@@ -389,6 +389,32 @@
 
       <div class="row flip">
         <div class="text rise">
+          <h3>Run the board before you build it</h3>
+          <p>The Lab runs MicroPython on a simulated RP2040, ESP32 or STM32 whose pins drive the parts on your board: LEDs glow, WS2812s show their colours, servos turn, the OLED draws and you can click the buttons. Say what the firmware should do and the AI writes it, tests it in the simulator and runs it. The same file flashes onto the real board over USB.</p>
+          <ul>
+            <li>Boards without a microcontroller run as circuits in ngspice: a 555 blinker, a 4017 chaser</li>
+            <li>A logic analyser shows every pin; errors point at the line</li>
+            <li>37 popular parts with datasheet rules and simulated benches you can change</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/simulate.webp" width="1600" height="960" loading="lazy" alt="The Lab running MicroPython on an RP2040 servo board: the code on the left, servo dials and a simulated OLED on the board, a logic analyser below"></div>
+      </div>
+
+      <div class="row">
+        <div class="text rise">
+          <h3>See the current in your copper</h3>
+          <p>Every check solves how current flows through the real tracks, pours and vias of each supply rail. You see the voltage each part really gets, the copper that runs warm and what a linear regulator burns, with particles moving the way the current flows.</p>
+          <ul>
+            <li>Hover any copper for amps, A/mm&sup2; and temperature rise (IPC-2221)</li>
+            <li>Each rail's drop and regulator heat in the Checks tab</li>
+            <li>"Ask the AI to fix" sends the findings to the Copilot</li>
+          </ul>
+        </div>
+        <div class="frame rise"><img src="assets/power.webp" width="1600" height="960" loading="lazy" alt="The current view on an RP2040 servo board: a heat map over the pours, coloured tracks, the drop on each rail and the Power section in Checks"></div>
+      </div>
+
+      <div class="row flip">
+        <div class="text rise">
           <h3>Move parts by hand, undo anything</h3>
           <p>Arrow keys nudge the selection, <kbd>R</kbd> rotates, <kbd>Shift</kbd> <kbd>F</kbd> flips and <kbd>M</kbd> measures. Moving a part removes only the tracks that ran to it, and the design-rule check runs by itself after every change, so the ratsnest is always current.</p>
           <ul>
@@ -582,7 +608,7 @@ gnd += u1[<span class="s">"GND"</span>], c_in[<span class="n">2</span>]</code></
       <svg viewBox="0 0 32 32" aria-hidden="true"><defs><linearGradient id="lg2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#34e296"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs><rect width="32" height="32" rx="8" fill="url(#lg2)"/><rect x="10" y="10" width="12" height="12" rx="2" fill="none" stroke="#090b0f" stroke-width="2.4"/><path d="M5 13h4M5 16h4M5 19h4M23 13h4M23 16h4M23 19h4" stroke="#090b0f" stroke-width="2"/></svg>
       aipcb
     </a>
-    <span class="grow">Built on SKiDL, KiCad and Freerouting.</span>
+    <span class="grow">MIT licensed. Built on SKiDL, KiCad, ngspice and Freerouting.</span>
     <a href="#studio">Studio</a>
     <a href="#pipeline">Pipeline</a>
     <a href="#start">Get started</a>

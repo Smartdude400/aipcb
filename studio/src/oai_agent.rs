@@ -52,16 +52,16 @@ fn tool_specs() -> Value {
     json!([
         f("read_file", "Read a text file in the project. Paths are relative to the project root, e.g. circuits/example_ldo.py.",
           json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "first line, 1-based"}, "limit": {"type": "integer"}}), &["path"]),
-        f("edit_file", "Replace one exact, unique occurrence of old_text with new_text in a file under circuits/, libs/ or boards/.",
+        f("edit_file", "Replace one exact, unique occurrence of old_text with new_text in a file under circuits/, libs/, boards/ or firmware/.",
           json!({"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}), &["path", "old_text", "new_text"]),
-        f("write_file", "Create or overwrite a file under circuits/, libs/ or boards/.",
+        f("write_file", "Create or overwrite a file under circuits/, libs/, boards/ or firmware/ (firmware/<board>/main.py is the MicroPython program).",
           json!({"path": {"type": "string"}, "content": {"type": "string"}}), &["path", "content"]),
         f("list_files", "List project files. Optional directory and a filename filter like *.py.",
           json!({"dir": {"type": "string"}, "pattern": {"type": "string"}}), &[]),
         f("search", "Case-insensitive text search in project files. Returns path:line: text.",
           json!({"query": {"type": "string"}, "dir": {"type": "string"}}), &["query"]),
-        f("run_pipeline", "Run a pipeline step: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC, then the power analysis), autoroute (args e.g. --pour GND, --clean), render, fab, power (the full current / voltage-drop / heating report), partlab (datasheet rules and simulated benches for the known parts on the board; args \"list\" for the catalog, or \"run <part> --bench <type> --set k=v\" to test one part). Runs on the current board unless board names another one (circuits/<board>.py must exist).",
-          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab", "power", "partlab"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
+        f("run_pipeline", "Run a pipeline step: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC, then the power analysis), autoroute (args e.g. --pour GND, --clean), render, fab, power (the full current / voltage-drop / heating report), partlab (datasheet rules and simulated benches for the known parts on the board; args \"list\" for the catalog, or \"run <part> --bench <type> --set k=v\" to test one part), firmware (MicroPython on the board's microcontroller, simulated with the board's real LEDs, buttons, servos, WS2812s and I2C parts; args \"pins\" maps each GPIO to what it drives, \"check --seconds 5 --press SW1@1.5\" runs firmware/<board>/main.py (pressing that button at 1.5 s) and reports pin activity, devices and errors with line numbers, \"new\" writes a blink starter), circuitsim (boards without a MicroPython chip: the whole circuit in ngspice; args \"--seconds 6\", \"--press SW1\"; reports how each LED blinks and its current). Runs on the current board unless board names another one (circuits/<board>.py must exist).",
+          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab", "power", "partlab", "firmware", "circuitsim"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
         f("board_info", "Parts (value, footprint, LCSC, pin to net), nets, ERC and DRC results of the current board.",
           json!({}), &[]),
         f("board_query", "Parts on the current board: position (mm from the board's top-left corner, like PLACEMENT), rotation, side, size, locked, and the net on each pad. Give refs to see only some parts. Use this instead of reading the .kicad_pcb.",
@@ -799,10 +799,10 @@ fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
 fn writable(root: &Path, path: &Path) -> Result<(), String> {
     let rel = path.strip_prefix(root).map_err(|_| "outside the project")?;
     let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
-    if ["circuits", "libs", "boards"].contains(&first.as_str()) {
+    if ["circuits", "libs", "boards", "firmware"].contains(&first.as_str()) {
         Ok(())
     } else {
-        Err("Only files under circuits/, libs/ and boards/ can be changed".into())
+        Err("Only files under circuits/, libs/, boards/ and firmware/ can be changed".into())
     }
 }
 
@@ -897,7 +897,7 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, existing: &[String],
         }
         "run_pipeline" => {
             let step = s("step");
-            if !["build", "check", "autoroute", "render", "fab", "power", "partlab"].contains(&step.as_str()) {
+            if !["build", "check", "autoroute", "render", "fab", "power", "partlab", "firmware", "circuitsim"].contains(&step.as_str()) {
                 return Err(format!("Unknown step {step}"));
             }
             let args: Vec<String> = s("args").split_whitespace().map(String::from).collect();

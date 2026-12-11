@@ -128,7 +128,23 @@ pull-ups, LED current, I2C rise time, crystal load capacitance, USB-C CC resisto
 simulated with ngspice; build/<board>/partlab.json has the details and uv run tools/partlab.py board <board> prints \
 them. uv run tools/partlab.py list shows the catalog; uv run tools/partlab.py run <part> [--bench <type> --set k=v] \
 tests one part on its own (e.g. --bench led --set vs=5 --set r=150). When you add a catalog part, use its symbol, \
-footprint and LCSC number from the catalog and fix what the part checks report.";
+footprint and LCSC number from the catalog and fix what the part checks report.
+
+FIRMWARE AND SIMULATION: the Lab tab's Simulate mode runs the board. With an RP2040/RP2350, ESP32 or STM32 the \
+program is MicroPython in firmware/<board>/main.py (libraries in firmware/lib/, e.g. ssd1306.py); it runs on a \
+simulated chip whose pins drive the board's real LEDs, buttons, servo headers, WS2812 chains, I2C OLEDs and sensors, \
+and the same file runs on the real board. Before writing it run uv run tools/firmware.py <board> pins (what each GPIO \
+drives); after writing it run uv run tools/firmware.py <board> check --seconds 5 (add --press SW1@1.5 to press a button \
+at 1.5 s) and fix every error it reports. \
+Parts the board lacks can be plugged in for the simulation with comment lines such as # sim: J4 = oled, \
+# sim: GPIO6 = neopixel 8, # sim: J3.2 = led green, # sim: IO5 = button. Never add a loop without a sleep. \
+Boards without such a chip (555 blinkers, logic counters, transistors) are simulated as a circuit: \
+uv run tools/circuitsim.py <board> --seconds 6 [--press SW1] reports how each LED blinks and its current; to change \
+what such a board does, change the circuit and simulate again.
+
+COMMANDS: run each pipeline command on its own, exactly as uv run tools/<script>.py ... (PYTHONIOENCODING is already \
+set): no environment-variable prefix, no ; && or | chaining, no cd. Anything else waits for a permission prompt that \
+nobody answers here. Read files with the Read tool instead of cat or Get-Content.";
 
 /// Locate a Claude Code executable that can run headless with the user's own login.
 pub fn find_claude() -> Option<PathBuf> {
@@ -190,7 +206,7 @@ pub fn start(
         .arg("-p")
         .args(["--output-format", "stream-json", "--verbose", "--include-partial-messages"])
         .args(["--permission-mode", "acceptEdits"])
-        .args(["--allowedTools", "Bash(uv run tools/*)", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch"])
+        .args(["--allowedTools", "Bash(uv run tools/*)", "PowerShell(uv run tools/*)", "Read", "Edit", "Write", "Glob", "Grep", "WebSearch", "WebFetch"])
         .args(["--append-system-prompt", SYSTEM_PROMPT]);
     if let Some(id) = resume {
         cmd.args(["--resume", id]);

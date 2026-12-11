@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-10)
 
+- **Run your board before you build it** (Lab → Simulate). Boards with an RP2040, RP2350, ESP32 or STM32 run real
+  MicroPython (`firmware/<board>/main.py`) on a simulated chip whose pins drive the parts on your board: LEDs glow
+  (also through transistor drivers), WS2812 chains show their colours, servos on 3-pin headers turn, SSD1306/SH1106
+  OLEDs draw what the code draws, buttons can be clicked, ADC dividers read their voltage and a logic analyser shows
+  every pin. Parts the board doesn't have can be plugged in with a comment (`# sim: J4 = oled`). Errors point at the
+  line. The same file goes onto the real board with "Flash to board" (mpremote over USB).
+- **The AI writes the firmware.** Type what it should do and press "Write it": the AI looks up what each pin
+  drives, writes main.py, runs it in the simulator (pressing buttons if needed) until it works, and the Lab runs it.
+  `uv run tools/firmware.py <board> check --press SW1@1.5` does the same from a terminal.
+- **Boards without a microcontroller are simulated as circuits.** "Power on" runs the whole board in ngspice: 555
+  timers, transistors, LEDs, regulators, buttons, and logic chips like the CD4017 counter. The board view plays it back
+  with each LED glowing as bright as its current, notes say how fast each LED blinks and how much it draws, and a
+  scope shows the nets that switch. The AI can change the circuit and simulate again until it does what you asked.
+- The Parts Lab is still there, as the Lab's "Part tests" mode.
 - **Parts Lab: test parts right in Studio** (Lab tab, Ctrl+5). A catalog of 37 popular parts (RP2040, RP2350,
   ESP32-S3 and ESP32 modules, ATmega328P, ATtiny85, STM32F103, CH32V003, OLED/TFT/LCD display modules, LEDs, WS2812B,
   LDOs, a Li-ion charger, MOSFET, Schottky, sensors, USB-C, USB-UART, flash, crystal, 555, PWM and motor drivers).
@@ -118,6 +132,16 @@
 - **Chat compaction.** With local and cloud models, long conversations are trimmed and then summarized once they pass a
   token limit (24k by default; change it in Settings → AI, 0 turns it off). The Copilot footer shows how full the
   context is, with a **Compact** button (also in Ctrl+K). Claude Code compacts on its own.
+
+- **aipcb is now MIT licensed** (`LICENSE`).
+- **Closing Studio stops what it started:** the AI, a running simulation and background checks no longer keep
+  running after the window is gone. Build, autoroute and part moves still finish, so the board file is never cut off
+  halfway through saving.
+- **If Studio crashes,** the details go to `%APPDATA%\aipcb-studio\crash.log` and the next start says so in the
+  Copilot, with where the file is.
+- **Studio remembers its window size** and whether it was maximized.
+- The README covers the Lab, the current view, the "Windows protected your PC" prompt for the unsigned exe, crash
+  reports and how to uninstall; the project page shows the simulator and the current view.
 
 ## 0.1.1 (2026-12-06)
 

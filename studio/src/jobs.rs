@@ -20,6 +20,39 @@ pub struct Job {
     pub snapshot: Option<std::path::PathBuf>,
 }
 
+/// Processes started by spawn that are still running: (pid, writes the board). Studio stops the others when it closes.
+static RUNNING: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Scripts that save the .kicad_pcb: left to finish when Studio closes, so the board is never cut off mid-save.
+fn writes_board(args: &[String]) -> bool {
+    args.iter().any(|a| ["tools/build.py", "tools/autoroute.py", "tools/edit.py"].contains(&a.as_str()))
+}
+
+/// Stop every running job that doesn't write the board (checks, part tests, simulations, renders...), with the
+/// processes it started. Returns how many board-writing jobs are still running.
+pub fn stop_on_exit() -> usize {
+    let list = RUNNING.lock().map(|l| l.clone()).unwrap_or_default();
+    for (pid, _) in list.iter().filter(|(_, keep)| !keep) {
+        kill_pid(*pid);
+    }
+    list.iter().filter(|(_, keep)| *keep).count()
+}
+
+pub fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = Command::new("kill").arg(pid.to_string()).status();
+}
+
 pub fn spawn(root: &Path, program: &Path, args: &[String], ctx: egui::Context) -> std::io::Result<Receiver<JobEvent>> {
     let mut cmd = Command::new(program);
     cmd.current_dir(root)
@@ -34,6 +67,10 @@ pub fn spawn(root: &Path, program: &Path, args: &[String], ctx: egui::Context) -
         cmd.creation_flags(0x0800_0000);
     }
     let mut child = cmd.spawn()?;
+    let pid = child.id();
+    if let Ok(mut l) = RUNNING.lock() {
+        l.push((pid, writes_board(args)));
+    }
     let (tx, rx) = channel();
     let out = child.stdout.take().unwrap();
     let err = child.stderr.take().unwrap();
@@ -57,6 +94,9 @@ pub fn spawn(root: &Path, program: &Path, args: &[String], ctx: egui::Context) -
             ctx.request_repaint();
         }
         let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        if let Ok(mut l) = RUNNING.lock() {
+            l.retain(|(p, _)| *p != pid);
+        }
         let _ = tx.send(JobEvent::Exited(code));
         ctx.request_repaint();
     });

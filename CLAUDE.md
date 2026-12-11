@@ -22,6 +22,8 @@ scripted with `kicad-cli`.
 - `boards/<board>/<board>.kicad_pcb`: the board (source of truth for placement, routing, zones, outline).
   Commit it. The user opens `<board>.kicad_pro` in KiCad.
 - `libs/footprints/<Lib>.pretty`, `libs/symbols/*.kicad_sym`: project-specific parts. They override stock libs.
+- `firmware/<board>/main.py`: MicroPython for the board's microcontroller (commit it); shared drivers in
+  `firmware/lib/` (ssd1306.py). The same file runs in the simulator and on the real board.
 - `build/<board>/`: generated output (netlist.json, schematic SVG, drc.json, renders, fab). Not committed.
 - `tools/`: pipeline scripts. `kicad_sync.py` runs in KiCad's bundled Python (it needs `pcbnew`). The others run
   with `uv run`. `tools/release.ps1 [-Publish]` builds the release files (and the GitHub release) from HEAD.
@@ -43,6 +45,10 @@ uv run tools/partlab.py test [<part>...] [--offline]  # Parts Lab suite: library
 uv run tools/partlab.py run <part> [--bench led --set vs=5 --set r=150]  # one part, optionally with other values
 uv run tools/partlab.py board <board>     # datasheet rules + benches for the known parts on a board (check.py runs it)
 uv run tools/spice.py --selftest          # KiCad's ngspice (bin/ngspice.dll via ctypes) against closed-form circuits
+uv run tools/firmware.py <board> pins     # what each GPIO drives (LEDs, buttons, servos, WS2812, I2C devices)
+uv run tools/firmware.py <board> check [--seconds 5] [--press SW1@1.5]  # run firmware/<board>/main.py in simulated time
+uv run tools/firmware.py <board> run|new|flash  # real time JSON events (Studio) | blink starter | copy to a board (mpremote)
+uv run tools/circuitsim.py <board> [--seconds 6] [--press SW1] [--set NET=V]  # MCU-less board in ngspice -> sim.json
 uv run tools/autoroute.py <board> [--clean] [--pour GND] [--passes N]  # Freerouting, then DRC
 uv run tools/edit.py <board> info|move|nudge|rotate|flip|lock|align|distribute|unroute ...  # edit by ref
 uv run tools/render.py <board> [--hq]     # build/<board>/render/{top,bottom,iso}.png + layout SVGs
@@ -80,7 +86,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   `[aipcb context]` block (board, selection, DRC/ERC). In Studio, refer to parts by reference so they become links.
 - AI backends: Claude Code (`agent.rs`, allowed tools include WebSearch/WebFetch) or any OpenAI-compatible endpoint
   (`oai_agent.rs`: SSE streaming, a function-calling loop with read/edit/write/list/search/run_pipeline/board_info/
-  find_parts/check_footprint/web_search/fetch_url, writes limited to circuits/, libs/ and boards/). `web.rs` does the
+  find_parts/check_footprint/web_search/fetch_url, writes limited to circuits/, libs/, boards/ and firmware/). `web.rs` does the
   search (DuckDuckGo HTML) and page-to-text. History is compacted past `compact_tokens` (config, default 24k,
   capped at 85 % of the model's window when `GET /models` reports it). The meter counts the whole request: system
   prompt, tool definitions and history (estimated at 3.3 chars/token, then the server's real `usage` from
@@ -105,7 +111,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
 - Command palette: ranked (exact part/net name first), with rotate/flip/lock/unroute for the selection; on the PCB,
   R rotates and Shift+F flips the selected parts (both through `tools/edit.py`); the part right-click menu has the
   same edits. Keys: F fit, R/Shift+F, arrows nudge 0.5 mm (Shift 0.1), M measure, Ctrl+Z undo/redo, Ctrl+K palette,
-  Ctrl+1..5 tabs (5 = Parts Lab), F1 (or ? in the view bar) lists them. A cursor readout (board mm, zoom %) sits top-right.
+  Ctrl+1..5 tabs (5 = Lab), F1 (or ? in the view bar) lists them. A cursor readout (board mm, zoom %) sits top-right.
 - After a Build or a board edit Studio runs check.py quietly (job "Checking quietly"), so the ratsnest and the
   ERC/DRC status stay current. After an AI run that changed files, a chat note says what changed (circuit lines,
   parts moved, tracks, DRC before → after) with "View changes" (`model::line_diff`, `moved_parts`).
@@ -143,7 +149,24 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   with one mistake per rule. Rail voltages come from net names, else power.json. Studio: Lab tab (`lab.rs`,
   `Tab::Lab`, Ctrl+5, `AIPCB_TAB=lab`, `AIPCB_LAB=<part>|_board`) runs partlab.py itself (not a chat job), draws
   the plots, and the Checks tab has a Parts section. The AI gets part problems in board_info and the context block,
-  and run_pipeline has a `partlab` step (`partlab.py <board> [command ...]`).
+  and run_pipeline has a `partlab` step (`partlab.py <board> [command ...]`). The Lab has two modes (`LabMode`, a
+  bar on top): Simulate (default) and Part tests (the above; `AIPCB_LAB` opens it).
+- Lab → Simulate (`labsim.rs`): boards with an RP2040/RP2350, ESP32 or STM32 run MicroPython (`tools/firmware.py`:
+  `Target` maps GPIOs through nets and series resistors to devices: LEDs (also through NPN/N-MOSFET drivers), WS2812
+  chains (DOUT->DIN), switches, 3-pin servo headers, buzzers, catalog I2C parts (SSD1306/SH1106 decode commands into
+  a framebuffer, sensors answer chip ids), ADC dividers; `# sim: <ref|ref.pin|GPIO> = led|button|servo|oled|neopixel
+  N|pot|buzzer` lines plug in parts the board lacks). Shim modules machine/time/neopixel/framebuf/micropython replace
+  the real ones; `run` streams JSON lines (hello, pin, pwm, dev, print, error with the main.py line, end) and reads
+  press/adc/stop commands on stdin. Other boards run `tools/circuitsim.py` (netlist -> SPICE: R/C/L, LEDs by colour,
+  diodes, BJTs, MOSFETs, 555 as comparators + latch, linear regulators, switches, connectors as supplies; CD4017 and
+  inverters are Python models fed back as PWL sources over up to 3 passes) and play build/<board>/sim.json back
+  looped. Studio: code editor with Python colouring (error line red), Run/Stop/Save/Flash, "Write it" (the AI writes
+  and checks main.py or changes the circuit, then the Lab runs it), console, ADC sliders; the board canvas
+  (`canvas::show` with its own camera) gets LED glow, WS2812 colours, servo dials, docked OLED screens, clickable
+  buttons; a logic analyser (firmware) or scope (circuit) below. Hooks: `AIPCB_SIM=1` (Simulate, started; the
+  screenshot waits ~2.5 s into the run), `AIPCB_SIM_ASK=<text>` (press Write it). The context block gets a firmware
+  line and the simulation's errors/prints/notes; run_pipeline has `firmware` and `circuitsim` steps. Claude Code may
+  run `uv run tools/*` through Bash or PowerShell, but only as a single command without prefixes.
 - Current view (canvas `Layers::current`, view-bar bolt, key I, layer row, palette, `AIPCB_CURRENT=1`): the density
   maps over the pours, tracks coloured by current density with particles moving the way the current flows (speed from
   the density), the voltage drop at each rail's worst load, hot-spot markers, a legend top-right, and a tooltip with
@@ -165,6 +188,11 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   `AIPCB_SIZE=1280x760` (the minimum window size) as well as the default size.
 - OpenAI agent robustness: a panic inside one tool becomes that tool's error (the run and its history go on); an
   `{"error": ...}` event inside the stream (a server that fails mid-answer) ends the run with that message.
+- Closing (`App::on_exit`): stops the agent, the Lab simulation and every `jobs::spawn` process except board writers
+  (build.py, autoroute.py, edit.py finish so the .kicad_pcb is never half-saved; `jobs::stop_on_exit`), and saves the
+  window size/maximized state into the config (`Config::window`; not for test runs). Panics append to `crash.log`
+  next to the config; a panic on the main thread leaves a `crashed` marker that the next start turns into a Copilot
+  note (test hook `AIPCB_PANIC=1` panics on frame 10).
 - The agent counts as finished when the answer arrives (`Done`, or `finish_reason` on the OpenAI stream), not when
   the process or stream closes. Stop kills the whole process tree (`taskkill /T`): `claude.cmd` runs node under cmd.
 - Test hooks (env vars): `AIPCB_HOME=home|projects|templates|settings|new|off` (start page; without it Studio starts on
@@ -172,7 +200,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   `AIPCB_CONFIG=<json>`, `AIPCB_STREAM_LOG=<file>` (log every line an OpenAI-compatible server streams), `AIPCB_ENDPOINT=ollama` (select and auto-configure at startup;
   `AIPCB_ASK` then waits for it), `AIPCB_CONNECT=1`, `AIPCB_PALETTE=<query>`, `AIPCB_EXPLODE=1`, and: `AIPCB_SCREENSHOT=<png>` saves the window and quits; `AIPCB_SELECT=U1,C2`, `AIPCB_NET`,
   `AIPCB_TAB=schematic|code|3d`, `AIPCB_RIGHT=objects|nets|checks`, `AIPCB_RUN=check`, `AIPCB_ASK=...`,
-  `AIPCB_DEMO_CHAT=1`, `AIPCB_UNDO=1`, `AIPCB_HISTORY=1` (open the chat history), `AIPCB_HIDDEN=1` (open off-screen, no taskbar button, no focus: use it for automated runs), `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts), `AIPCB_FX=1` (a burst and the scan line in the screenshot), `AIPCB_CURRENT=1` (the current view on), `AIPCB_LAB=<part id>|_board` (Parts Lab on that part). Use these
+  `AIPCB_DEMO_CHAT=1`, `AIPCB_UNDO=1`, `AIPCB_HISTORY=1` (open the chat history), `AIPCB_HIDDEN=1` (open off-screen, no taskbar button, no focus: use it for automated runs), `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts), `AIPCB_FX=1` (a burst and the scan line in the screenshot), `AIPCB_CURRENT=1` (the current view on), `AIPCB_LAB=<part id>|_board` (Parts Lab on that part), `AIPCB_SIM=1`, `AIPCB_SIM_ASK=<text>` (Lab Simulate). Use these
   to check UI changes visually. Screen control can't attach to the dev build.
 - egui 0.38 API notes: `App::ui(&mut self, ui, frame)`; `egui::Panel::left/right/top/bottom(..).show(ui, ..)`;
   `Frame::new()`; integer `Margin`/`CornerRadius`; `ctx.style_mut_of(Theme::Dark, ..)`. Load local images
