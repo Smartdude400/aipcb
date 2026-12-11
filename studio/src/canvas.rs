@@ -1,6 +1,6 @@
 //! Interactive PCB view: pan/zoom, layers, selection, net highlight, DRC markers.
 
-use crate::model::{Drc, P, View};
+use crate::model::{Drc, P, Power, View};
 use crate::theme::{self, with_alpha};
 use egui::{Color32, Mesh, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use std::collections::BTreeSet;
@@ -79,11 +79,13 @@ pub struct Layers {
     pub silk: bool,
     pub ratsnest: bool,
     pub drc: bool,
+    /// The current view: power.json drawn over the copper (heat map, current particles, hot spots).
+    pub current: bool,
 }
 
 impl Default for Layers {
     fn default() -> Self {
-        Self { top: true, bottom: true, zones: true, silk: true, ratsnest: true, drc: true }
+        Self { top: true, bottom: true, zones: true, silk: true, ratsnest: true, drc: true, current: false }
     }
 }
 
@@ -145,6 +147,9 @@ pub struct CanvasState<'a> {
     pub view: &'a View,
     pub cache: &'a Cache,
     pub drc: Option<&'a Drc>,
+    pub power: Option<&'a Power>,
+    /// The pour current-density maps of power.json as textures (F, B).
+    pub heat: [Option<egui::TextureId>; 2],
     pub cam: &'a mut Camera,
     pub layers: Layers,
     pub selection: &'a BTreeSet<String>,
@@ -340,9 +345,18 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
             thick_line(&painter, cam, rect, &t.pts, t.w, c);
         }
     }
+    // ---- the current view (tools/power.py): what the copper really carries
+    let power = st.power.filter(|_| st.layers.current);
+    if let Some(pw) = power {
+        current_overlay(&painter, cam, rect, st.layers, pw, st.heat, st.time, hl);
+        ui.ctx().request_repaint();
+    }
+
     // ---- current flowing: along the highlighted net, or the nets of the selected parts
     let mut flow: Vec<(&str, Color32)> = Vec::new();
-    if let Some(h) = hl {
+    if power.is_some() {
+        // the current view shows the real flow instead
+    } else if let Some(h) = hl {
         flow.push((h, Color32::WHITE));
     } else if !st.selection.is_empty() && st.selection.len() <= 4 && crate::fx::on() {
         let mut nets: BTreeSet<&str> = BTreeSet::new();
@@ -699,18 +713,29 @@ pub fn show(ui: &mut egui::Ui, st: CanvasState) -> CanvasOut {
             }
         }
     }
+    // ---- current view: voltage drop at the loads, hot spots, a legend
+    if let Some(pw) = power {
+        current_labels(&painter, cam, rect, pw, st.selection, pulse);
+    }
     if let Some(p) = st.focus_marker {
         let s = cam.to_screen(rect, p);
         painter.circle_stroke(s, 14.0 + 6.0 * pulse, Stroke::new(2.0, theme::SELECT));
     }
 
-    // ---- tooltip
+    // ---- tooltip (in the current view: amps, density and heating under the pointer)
+    let current_tip = match (power, pointer) {
+        (Some(pw), Some(p)) => current_at(pw, p, st.layers, cam.scale, hover_fp.map(|i| v.footprints[i].reference.as_str())),
+        _ => None,
+    };
     if let Some(i) = hover_fp {
         let f = &v.footprints[i];
         out.hovered = Some(f.reference.clone());
         let fp_short = f.footprint.split(':').next_back().unwrap_or("");
         let net_line = hover_net.as_ref().map(|n| format!("\nnet {n}")).unwrap_or_default();
-        resp.clone().on_hover_text_at_pointer(format!("{}  {}\n{}{}", f.reference, f.value, fp_short, net_line));
+        let cur = current_tip.map(|t| format!("\n{t}")).unwrap_or_default();
+        resp.clone().on_hover_text_at_pointer(format!("{}  {}\n{}{}{}", f.reference, f.value, fp_short, net_line, cur));
+    } else if let Some(t) = current_tip {
+        resp.clone().on_hover_text_at_pointer(t);
     } else if let Some(n) = &hover_net {
         resp.clone().on_hover_text_at_pointer(format!("net {n}"));
     }
@@ -773,4 +798,211 @@ fn dashed(painter: &egui::Painter, a: Pos2, b: Pos2, c: Color32) {
         painter.line_segment([a + dir * t, a + dir * e], Stroke::new(1.2, c));
         t += on + off;
     }
+}
+
+
+// ---------------------------------------------------------------- the current view
+
+/// Current density (A/mm²) -> colour, the same log scale as tools/power.py's heat maps (0.3 .. 40 A/mm²).
+pub fn heat_color(j: f32, alpha: f32) -> Color32 {
+    const STOPS: [[f32; 3]; 7] = [[30., 64., 175.], [37., 99., 235.], [34., 211., 238.], [52., 226., 150.], [251., 189., 72.], [248., 96., 112.], [255., 255., 255.]];
+    let t = ((j.max(1e-6) / 0.3).ln() / (40.0f32 / 0.3).ln()).clamp(0.0, 1.0);
+    let k = t * (STOPS.len() - 1) as f32;
+    let i = (k.floor() as usize).min(STOPS.len() - 2);
+    let f = k - i as f32;
+    let c = |n: usize| (STOPS[i][n] * (1.0 - f) + STOPS[i + 1][n] * f) as u8;
+    Color32::from_rgba_unmultiplied(c(0), c(1), c(2), (alpha * 255.0) as u8)
+}
+
+/// Particle speed (mm/s on the board) for a current density: slow trickles, fast rivers.
+fn flow_speed(j: f32) -> f32 {
+    (0.6 + 0.45 * j.max(0.0).sqrt()).min(9.0)
+}
+
+fn layer_on(layers: Layers, l: &str) -> bool {
+    (l == "F" && layers.top) || (l == "B" && layers.bottom)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn current_overlay(painter: &egui::Painter, cam: &Camera, rect: Rect, layers: Layers, pw: &Power, heat: [Option<egui::TextureId>; 2], time: f64, hl: Option<&str>) {
+    let t = time as f32;
+    let motion = crate::fx::on();
+    let net_alpha = |net: &str| if hl.is_some_and(|h| h != net) { 0.18 } else { 1.0 };
+    // pours: the current-density map, bottom under top
+    for (k, layer) in [(1usize, "B"), (0, "F")] {
+        let (Some(tex), Some(h)) = (heat[k], pw.heat.get(layer)) else { continue };
+        if !layer_on(layers, layer) {
+            continue;
+        }
+        let a = if layer == "B" && layers.top { 0.38 } else { 0.8 };
+        let r = Rect::from_two_pos(
+            cam.to_screen(rect, h.origin),
+            cam.to_screen(rect, [h.origin[0] + h.w as f32 * h.h, h.origin[1] + h.hgt as f32 * h.h]),
+        );
+        painter.image(tex, r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha((a * 255.0) as u8));
+    }
+    // pours: particles drifting along the local current direction
+    for (layer, samples) in &pw.flow {
+        if !layer_on(layers, layer) {
+            continue;
+        }
+        let cell = 1.2f32;
+        for (x, y, ux, uy, j, net) in samples {
+            if *j < 0.4 {
+                continue;
+            }
+            let na = net_alpha(net);
+            let seed = (x * 12.9898 + y * 78.233).sin() * 43758.547;
+            let ph = if motion { (t * flow_speed(*j) + seed.fract().abs() * cell).rem_euclid(cell) } else { cell * 0.5 };
+            let off = ph - cell * 0.5;
+            let fade = (std::f32::consts::PI * ph / cell).sin();
+            let p = [x + ux * off, y + uy * off];
+            let tail = [p[0] - ux * 0.5, p[1] - uy * 0.5];
+            let strength = ((j / 0.4).ln() / (100.0f32).ln()).clamp(0.25, 1.0);
+            let a = fade * strength * na * if layer == "B" && layers.top { 0.5 } else { 1.0 };
+            let w = (cam.scale * 0.09).clamp(1.2, 2.6);
+            let (s0, s1) = (cam.to_screen(rect, tail), cam.to_screen(rect, p));
+            // a dark halo keeps the streak visible on the bright (dense) parts of the map
+            painter.line_segment([s0, s1], Stroke::new(w + 2.0, with_alpha(theme::BG, (150.0 * a) as u8)));
+            painter.line_segment([s0, s1], Stroke::new(w, with_alpha(Color32::WHITE, (235.0 * a) as u8)));
+        }
+    }
+    // tracks: coloured by their current density, with particles moving the way the current flows
+    for tr in &pw.tracks {
+        if !layer_on(layers, &tr.layer) {
+            continue;
+        }
+        let na = net_alpha(&tr.net);
+        thick_line(painter, cam, rect, &[tr.a, tr.b], tr.w, heat_color(tr.j, 0.9 * na));
+        let len = ((tr.b[0] - tr.a[0]).powi(2) + (tr.b[1] - tr.a[1]).powi(2)).sqrt();
+        if len < 1e-3 || tr.j < 0.2 {
+            continue;
+        }
+        let spacing = 1.0f32;
+        let v = flow_speed(tr.j);
+        let mut d = if motion { (t * v).rem_euclid(spacing) } else { spacing * 0.5 };
+        let r = (tr.w * cam.scale * 0.28).clamp(1.0, 3.6);
+        while d < len {
+            let k = d / len;
+            let sp = cam.to_screen(rect, [tr.a[0] + (tr.b[0] - tr.a[0]) * k, tr.a[1] + (tr.b[1] - tr.a[1]) * k]);
+            painter.circle_filled(sp, r * 2.0, with_alpha(Color32::WHITE, (40.0 * na) as u8));
+            painter.circle_filled(sp, r, with_alpha(Color32::WHITE, (235.0 * na) as u8));
+            d += spacing;
+        }
+    }
+    // vias that carry current: a ring in the colour of what they carry
+    for vi in &pw.vias {
+        if vi.i < 0.01 {
+            continue;
+        }
+        let c = cam.to_screen(rect, vi.pos);
+        let j = vi.i / 0.03; // a 0.3 mm barrel's cross-section is about 0.026 mm²
+        painter.circle_stroke(c, (0.42 * cam.scale).max(3.0), Stroke::new(2.0, heat_color(j, 0.95 * net_alpha(&vi.net))));
+    }
+}
+
+fn pill(painter: &egui::Painter, at: Pos2, text: &str, color: Color32, anchor: egui::Align2) {
+    let g = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), color);
+    let r = anchor.anchor_size(at, g.size()).expand2(Vec2::new(6.0, 2.0));
+    painter.rect(r, 4.0, with_alpha(theme::BG, 225), Stroke::new(1.0, with_alpha(color, 120)), egui::StrokeKind::Inside);
+    painter.galley(r.min + Vec2::new(6.0, 2.0), g, color);
+}
+
+fn current_labels(painter: &egui::Painter, cam: &Camera, rect: Rect, pw: &Power, selection: &BTreeSet<String>, pulse: f32) {
+    // the drop each load sees: the worst of each rail always, the rest when zoomed in or selected
+    for r in pw.rails.iter() {
+        for l in &r.loads {
+            let Some(at) = l.at else { continue };
+            let worst = r.worst_load.as_deref() == Some(l.reference.as_str());
+            if !(worst && cam.scale > 5.0 || cam.scale > 16.0 || selection.contains(&l.reference)) || l.drop_mv < 0.05 {
+                continue;
+            }
+            let s = cam.to_screen(rect, at);
+            if !rect.contains(s) {
+                continue;
+            }
+            let pct = l.pct.filter(|p| *p >= 0.1).map(|p| format!(" ({p:.1} %)")).unwrap_or_default();
+            let (sign, col) = if r.ground { ("+", theme::TEXT_DIM) } else { ("\u{2212}", if l.pct.unwrap_or(0.0) > 2.5 { theme::WARN } else { theme::TEXT }) };
+            let text = if l.drop_mv >= 10.0 { format!("{} {sign}{:.0} mV{pct}", r.net, l.drop_mv) } else { format!("{} {sign}{:.1} mV{pct}", r.net, l.drop_mv) };
+            pill(painter, s + Vec2::new(0.0, -10.0), &text, col, egui::Align2::CENTER_BOTTOM);
+        }
+    }
+    // hot spots
+    for f in &pw.findings {
+        let Some(p) = f.pos else { continue };
+        let c = if f.severity == "error" { theme::ERROR } else { theme::WARN };
+        let s = cam.to_screen(rect, p);
+        painter.circle_stroke(s, 9.0 + 4.0 * pulse, Stroke::new(2.0, c));
+        painter.text(s, egui::Align2::CENTER_CENTER, crate::theme::icon::BOLT, egui::FontId::proportional(12.0), c);
+    }
+    // legend (top-right, under the zoom readout: the bottom corners hold the view bar, hint and checks pill)
+    let w = 210.0;
+    let r = Rect::from_min_size(Pos2::new(rect.right() - 12.0 - w, rect.top() + 48.0), Vec2::new(w, 54.0));
+    painter.rect(r, 8.0, with_alpha(theme::PANEL, 235), Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    painter.text(r.min + Vec2::new(10.0, 8.0), egui::Align2::LEFT_TOP, format!("{}  CURRENT DENSITY", crate::theme::icon::BOLT), egui::FontId::proportional(10.5), theme::TEXT_DIM);
+    let bar = Rect::from_min_size(r.min + Vec2::new(10.0, 26.0), Vec2::new(w - 20.0, 7.0));
+    let mut m = Mesh::default();
+    let n = 24;
+    for k in 0..=n {
+        let f = k as f32 / n as f32;
+        let j = 0.3 * (40.0f32 / 0.3).powf(f);
+        let c = heat_color(j, 1.0);
+        let x = bar.left() + bar.width() * f;
+        m.colored_vertex(Pos2::new(x, bar.top()), c);
+        m.colored_vertex(Pos2::new(x, bar.bottom()), c);
+        if k > 0 {
+            let b = (k as u32) * 2;
+            m.add_triangle(b - 2, b - 1, b);
+            m.add_triangle(b - 1, b, b + 1);
+        }
+    }
+    painter.add(Shape::mesh(m));
+    for (f, label) in [(0.0, "0.3"), (0.465, "3"), (1.0, "40 A/mm\u{b2}")] {
+        let x = bar.left() + bar.width() * f;
+        let al = if f == 0.0 { egui::Align2::LEFT_TOP } else if f == 1.0 { egui::Align2::RIGHT_TOP } else { egui::Align2::CENTER_TOP };
+        painter.text(Pos2::new(x, bar.bottom() + 3.0), al, label, egui::FontId::proportional(10.0), theme::TEXT_FAINT);
+    }
+}
+
+/// What the copper under `p` carries, for the tooltip.
+fn current_at(pw: &Power, p: P, layers: Layers, scale: f32, part: Option<&str>) -> Option<String> {
+    if let Some(r) = part {
+        let lines: Vec<String> = pw
+            .rails
+            .iter()
+            .flat_map(|rail| rail.loads.iter().filter(|l| l.reference == r).map(move |l| (rail, l)))
+            .map(|(rail, l)| {
+                let est = if l.assumed { " (estimated)" } else { "" };
+                if rail.ground {
+                    format!("returns {:.3} A to {}{est}, which sits {:.1} mV above the source", l.a, rail.net, l.drop_mv)
+                } else {
+                    format!("draws {:.3} A from {}{est}, sees {:.1} mV less", l.a, rail.net, l.drop_mv)
+                }
+            })
+            .chain(pw.parts.iter().filter(|x| x.reference == r).map(|x| format!("burns {:.2} W, about {:.0} \u{b0}C inside", x.p_w, x.tj)))
+            .collect();
+        return (!lines.is_empty()).then(|| lines.join("\n"));
+    }
+    let slack = 3.0 / scale;
+    let hit = pw
+        .tracks
+        .iter()
+        .filter(|t| layer_on(layers, &t.layer) && dist_to_seg(p, t.a, t.b) <= t.w / 2.0 + slack)
+        .max_by(|a, b| a.i.total_cmp(&b.i));
+    if let Some(t) = hit {
+        return Some(format!("{}  {:.3} A in {:.2} mm\n{:.1} A/mm\u{b2}, +{:.1} \u{b0}C (IPC-2221)", t.net, t.i, t.w, t.j, t.dt));
+    }
+    let mut best: Option<(f32, &(f32, f32, f32, f32, f32, String), &str)> = None;
+    for (layer, samples) in &pw.flow {
+        if !layer_on(layers, layer) {
+            continue;
+        }
+        for s in samples {
+            let d = (s.0 - p[0]).powi(2) + (s.1 - p[1]).powi(2);
+            if d < 0.8 && best.is_none_or(|b| d < b.0) {
+                best = Some((d, s, layer.as_str()));
+            }
+        }
+    }
+    best.map(|(_, s, layer)| format!("{} pour ({layer}.Cu)  about {:.1} A/mm\u{b2}", s.5, s.4))
 }

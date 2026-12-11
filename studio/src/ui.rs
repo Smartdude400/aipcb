@@ -15,6 +15,8 @@ const P_REVIEW_BOARD: &str = "Review this board for electrical, layout and manuf
 const P_ORDER: &str = "Is this board ready to order from JLCPCB with assembly? Check DRC, part numbers and anything else missing.";
 const P_PLACEMENT: &str = "Improve the component placement (update PLACEMENT, rebuild with --place, re-route, check) and explain what you changed.";
 const P_FIX_DRC: &str = "Fix the DRC problems on this board (see build/<board>/drc.json via tools/check.py). Explain each fix briefly, then re-run the check.";
+const P_FIX_POWER: &str = "Fix the power problems on this board: tools/check.py prints them after the DRC (tools/power.py solves the current in the copper; build/<board>/power.json has the details). Widen tracks with NETCLASSES, add or widen pours (POURS), add vias where current changes layer, or move parts so the current path is short and wide. Explain each fix briefly, then run tools/check.py again and compare the voltage drops.";
+const P_SET_CURRENTS: &str = "The power analysis guesses the supply current of some parts. Look up what each part draws (datasheets: typical and maximum supply current, LED current, what a connector feeds), then add a CURRENTS dict to the circuit file: {\"<rail>\": {\"source\": \"<ref>\", \"loads\": {\"<ref or glob>\": amps}}}. Use realistic worst cases (a servo stalls at 1-2 A, a radio transmits in bursts). Run tools/check.py and summarize the voltage drops and anything that runs hot.";
 const P_FIX_ERC: &str = "Fix the ERC errors in the circuit (run tools/build.py to see them). Explain each fix briefly.";
 
 fn p_explain(list: &str) -> String {
@@ -46,7 +48,7 @@ impl Studio {
                         ui.min_rect().left()
                     })
                     .inner;
-                let w = 3.0 * 92.0 + 6.0;
+                let w = 4.0 * 92.0 + 6.0;
                 let lo = left_end + 16.0;
                 let hi = (right_start - 16.0 - w).max(lo);
                 let x = (full.center().x - w / 2.0).clamp(lo, hi);
@@ -255,13 +257,14 @@ impl Studio {
 
     /// Schematic | Code | PCB, centred in the top bar.
     fn view_switch(&mut self, ui: &mut egui::Ui, outer: Rect) {
-        let tabs = [(format!("{}  Schematic", icon::SCHEMATIC), 0usize), (format!("{}  Code", icon::CODE), 1), (format!("{}  PCB", icon::CHIP), 2)];
+        let tabs = [(format!("{}  Schematic", icon::SCHEMATIC), 0usize), (format!("{}  Code", icon::CODE), 1), (format!("{}  PCB", icon::CHIP), 2), (format!("{}  Lab", icon::PARTS), 3)];
         let idx = match self.tab {
             Tab::Schematic => 0,
             Tab::Code => 1,
             Tab::Pcb | Tab::Render => 2,
+            Tab::Lab => 3,
         };
-        let w = (outer.width() - 6.0) / 3.0;
+        let w = (outer.width() - 6.0) / 4.0;
         let p = ui.painter().clone();
         p.rect_filled(outer, CornerRadius::same(theme::R_MD), theme::BG);
         p.rect_stroke(outer, CornerRadius::same(theme::R_MD), Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
@@ -283,6 +286,7 @@ impl Studio {
                 self.tab = match i {
                     0 => Tab::Schematic,
                     1 => Tab::Code,
+                    3 => Tab::Lab,
                     _ if matches!(self.tab, Tab::Pcb | Tab::Render) => self.tab,
                     _ if self.pcb_3d => Tab::Render,
                     _ => Tab::Pcb,
@@ -1094,6 +1098,14 @@ impl Studio {
             ui.label(RichText::new("● DRC").color(c).strong());
             ui.label(RichText::new(if drc.is_some() { format!("{} · {} · {u} unrouted", home::plural(e, "error"), home::plural(w, "warning")) } else { "not run yet: press Run DRC".into() }).color(theme::TEXT_DIM));
             ui.end_row();
+            if let Some(p) = &self.power {
+                let (pe, pw) = (p.count("error"), p.count("warning"));
+                let c = if pe > 0 { theme::ERROR } else if pw > 0 { theme::WARN } else { theme::ACCENT };
+                ui.label(RichText::new("● Power").color(c).strong());
+                let peak = p.supply().map(|r| r.current).fold(0.0f32, f32::max);
+                ui.label(RichText::new(format!("{} · {} · {peak:.2} A peak", home::plural(pe, "error"), home::plural(pw, "warning"))).color(theme::TEXT_DIM));
+                ui.end_row();
+            }
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -1136,6 +1148,8 @@ impl Studio {
                     ui.label(RichText::new(more).color(theme::TEXT_DIM).size(theme::size::SMALL));
                 });
             }
+            self.power_section(ui, &mut focus, &mut send);
+            self.parts_section(ui, &mut focus);
             if let Some(erc) = &erc {
                 let msgs: Vec<&model::ErcMsg> = erc.messages.iter().collect();
                 if !msgs.is_empty() {
@@ -1218,6 +1232,9 @@ impl Studio {
         }
         if let Some((pos, refs, net)) = focus {
             self.focus_marker = pos;
+            if self.power.as_ref().is_some_and(|p| p.findings.iter().any(|f| f.pos.is_some() && f.pos == pos)) {
+                self.layers.current = true; // a power finding: show the current around it
+            }
             self.selection = refs.into_iter().collect();
             if net.is_some() {
                 self.hl_net = net;
@@ -1230,6 +1247,154 @@ impl Studio {
         if let Some(s) = send {
             self.send(s);
         }
+    }
+
+    /// Checks tab: what tools/power.py found. Rails with their current and worst voltage drop, regulators, hot spots.
+    fn power_section(&mut self, ui: &mut egui::Ui, focus: &mut Option<(Option<model::P>, Vec<String>, Option<String>)>, send: &mut Option<String>) {
+        let Some(p) = self.power.clone() else {
+            return;
+        };
+        let who = self.backend_name();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}  POWER · {}", icon::BOLT, home::plural(p.supply().count(), "rail"))).size(theme::size::CAPTION).strong().color(theme::TEXT_DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let on = self.layers.current;
+                let b = egui::Button::new(RichText::new(if on { "Hide current" } else { "Show current" }).size(theme::size::SMALL).color(if on { theme::ACCENT } else { theme::TEXT }))
+                    .fill(if on { with_alpha(theme::ACCENT, 28) } else { theme::CARD });
+                if ui.add(b).on_hover_text("The current view (I): current density in the copper, particles that move the way the current flows").clicked() {
+                    self.layers.current = !on;
+                    self.tab = Tab::Pcb;
+                }
+            });
+        });
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let worst = p.rails.iter().map(|r| r.max_drop_mv).fold(1.0f32, f32::max);
+            for r in &p.rails {
+                let row = ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, theme::net_color(&r.net));
+                    let cell = |ui: &mut egui::Ui, w: f32, text: &str, font: egui::FontId, color: Color32, align: egui::Align2| {
+                        let (c, _) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
+                        let at = if align == egui::Align2::RIGHT_CENTER { c.right_center() } else { c.left_center() };
+                        ui.painter().with_clip_rect(c).text(at, align, text, font, color);
+                    };
+                    cell(ui, 62.0, &r.net, egui::FontId::proportional(theme::size::SMALL), theme::TEXT, egui::Align2::LEFT_CENTER);
+                    if let Some(note) = &r.note {
+                        ui.label(RichText::new(note).size(theme::size::CAPTION).color(theme::TEXT_FAINT));
+                        return;
+                    }
+                    cell(ui, 54.0, &format!("{:.2} A", r.current), egui::FontId::monospace(theme::size::SMALL), theme::TEXT, egui::Align2::RIGHT_CENTER);
+                    ui.add_space(4.0);
+                    let pct = r.loads.iter().find(|l| Some(&l.reference) == r.worst_load.as_ref()).and_then(|l| l.pct);
+                    let col = if pct.unwrap_or(0.0) > 5.0 { theme::ERROR } else if pct.unwrap_or(0.0) > 2.5 { theme::WARN } else { theme::ACCENT };
+                    let (bar, _) = ui.allocate_exact_size(egui::vec2((ui.available_width() - 70.0).max(20.0), 16.0), egui::Sense::hover());
+                    let track = Rect::from_center_size(bar.center(), egui::vec2(bar.width(), 5.0));
+                    ui.painter().rect_filled(track, 3.0, theme::PANEL_2);
+                    let f = (r.max_drop_mv / worst).clamp(0.02, 1.0);
+                    ui.painter().rect_filled(Rect::from_min_size(track.min, egui::vec2(track.width() * f, track.height())), 3.0, col);
+                    let sign = if r.ground { "+" } else { "\u{2212}" };
+                    ui.label(RichText::new(format!("{sign}{:.1} mV", r.max_drop_mv)).size(theme::size::SMALL).monospace().color(if r.ground { theme::TEXT_DIM } else { col }));
+                });
+                let hint = match (&r.worst_load, r.ground) {
+                    (Some(w), false) => format!("{}: {} from {}. {} sees the largest drop. Copper loss {:.1} mW. Click to show the net.", r.net, home::plural(r.loads.len(), "load"), r.sources.join(", "), w, r.loss_w * 1000.0),
+                    (Some(w), true) => format!("{}: return current to {}. The ground under {} sits highest. Copper loss {:.1} mW.", r.net, r.sources.join(", "), w, r.loss_w * 1000.0),
+                    _ => r.net.clone(),
+                };
+                let resp = row.response.interact(egui::Sense::click()).on_hover_text(hint);
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    let at = r.loads.iter().find(|l| Some(&l.reference) == r.worst_load.as_ref()).and_then(|l| l.at);
+                    *focus = Some((at, r.worst_load.iter().cloned().collect(), Some(r.net.clone())));
+                    self.layers.current = true;
+                }
+            }
+            for part in &p.parts {
+                let col = if part.tj > 125.0 { theme::ERROR } else if part.tj > 100.0 { theme::WARN } else { theme::TEXT_DIM };
+                ui.label(RichText::new(format!("{}  {} burns {:.2} W, about {:.0} °C inside ({})", icon::CHIP, part.reference, part.p_w, part.tj, if part.linear { "linear" } else { "switching" })).size(theme::size::CAPTION).color(col));
+            }
+        });
+        ui.add_space(4.0);
+        for f in &p.findings {
+            let col = if f.severity == "error" { theme::ERROR } else { theme::WARN };
+            let r = egui::Frame::new().fill(theme::PANEL_2).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(CornerRadius::same(theme::R_SM)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(icon::BOLT).color(col).size(12.0));
+                    ui.add(egui::Label::new(RichText::new(&f.what).size(11.5)).wrap());
+                });
+            }).response.interact(egui::Sense::click());
+            if r.hovered() {
+                ui.painter().rect_stroke(r.rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, with_alpha(col, 140)), egui::StrokeKind::Inside);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if r.clicked() {
+                *focus = Some((f.pos, f.refs.clone(), Some(f.net.clone())));
+                self.layers.current = true;
+            }
+            ui.add_space(3.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let idle = self.agent.is_none();
+            if !p.findings.is_empty() {
+                let b = egui::Button::new(RichText::new(format!("{}  Ask {} to fix", icon::SPARKLE, providers::short(&who, 14))).strong().color(theme::BG)).fill(theme::ACCENT);
+                if ui.add_enabled(idle, b).on_disabled_hover_text("The AI is busy").clicked() {
+                    *send = Some(P_FIX_POWER.into());
+                }
+            }
+            if !p.assumed.is_empty() {
+                if ui.add_enabled(idle, egui::Button::new(format!("{}  Look up real currents", icon::GLOBE))).on_hover_text(format!("{} are estimates for {}. The AI reads the datasheets and writes CURRENTS into the circuit file.", "The currents", p.assumed.join(", "))).clicked() {
+                    *send = Some(P_SET_CURRENTS.into());
+                }
+            }
+        });
+        if !p.assumed.is_empty() {
+            ui.label(RichText::new(format!("Currents estimated for {}: set CURRENTS in the circuit for real numbers.", home::plural(p.assumed.len(), "part"))).size(theme::size::CAPTION).color(theme::TEXT_FAINT));
+        }
+        ui.add_space(8.0);
+    }
+
+    /// Checks tab: the Parts Lab's board rules (tools/partlab.py board): problems first, a button to the Lab.
+    fn parts_section(&mut self, ui: &mut egui::Ui, focus: &mut Option<(Option<model::P>, Vec<String>, Option<String>)>) {
+        let Some(b) = self.lab.board.clone().filter(|b| !b.checks.is_empty()) else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}  PARTS · {} known", icon::PARTS, b.matched.len())).size(theme::size::CAPTION).strong().color(theme::TEXT_DIM));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("Open Parts Lab").size(theme::size::SMALL))).on_hover_text("Every check with its simulated values (Ctrl+5)").clicked() {
+                    self.lab.selected = "_board".into();
+                    self.tab = Tab::Lab;
+                }
+            });
+        });
+        let bad: Vec<&lab::BoardCheck> = b.checks.iter().filter(|c| c.status == "fail" || c.status == "warn").collect();
+        if bad.is_empty() {
+            ui.label(RichText::new(format!("{}  {} checks pass: supply, decoupling, pull-ups, LED current, crystal, USB-C", icon::CHECK, b.checks.len())).size(theme::size::SMALL).color(theme::ACCENT));
+        }
+        for c in bad {
+            let col = lab::st_color(&c.status);
+            let r = egui::Frame::new().fill(theme::PANEL_2).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(CornerRadius::same(theme::R_SM)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new(icon::PARTS).color(col).size(12.0));
+                    ui.add(egui::Label::new(RichText::new(c.what.replace(" kohm", " kΩ").replace(" ohm", " Ω")).size(11.5)).wrap());
+                });
+            }).response.interact(egui::Sense::click());
+            if r.hovered() {
+                ui.painter().rect_stroke(r.rect, CornerRadius::same(theme::R_SM), Stroke::new(1.0, with_alpha(col, 140)), egui::StrokeKind::Inside);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if r.clicked() {
+                let at = self.view.as_ref().and_then(|v| v.footprints.iter().find(|f| c.refs.first() == Some(&f.reference)).map(|f| f.pos));
+                *focus = Some((at, c.refs.clone(), None));
+            }
+            ui.add_space(3.0);
+        }
+        ui.add_space(8.0);
     }
 
     /// The selected parts, or a hint. The action buttons are always there: with nothing selected they act on the board.
@@ -1465,6 +1630,7 @@ impl Studio {
                 Tab::Render => self.render_tab(ui),
                 Tab::Schematic => self.schematic_view(ui),
                 Tab::Code => self.code_view(ui),
+                Tab::Lab => self.lab_view(ui, time),
             }
             if matches!(self.tab, Tab::Pcb | Tab::Render) {
                 self.view_bar(ui.ctx(), rect);
@@ -1532,6 +1698,11 @@ impl Studio {
                             }
                         }
                         if self.tab == Tab::Pcb {
+                            let on = self.layers.current;
+                            let tip = if self.power.is_some() { "Current view (I): what the copper carries, voltage drop, hot spots" } else { "Current view (I): runs the check first" };
+                            if theme::icon_button(ui, icon::BOLT, if on { canvas::heat_color(12.0, 1.0) } else { theme::TEXT_DIM }, true, tip).clicked() {
+                                self.toggle_current();
+                            }
                             if theme::icon_button(ui, icon::RULER, if self.measure_on { theme::SELECT } else { theme::TEXT_DIM }, true, "Measure (M): click two points").clicked() {
                                 self.measure_on = !self.measure_on;
                                 self.measure_pts.clear();
@@ -1573,10 +1744,11 @@ impl Studio {
                                 ("R", "Rotate the selection 90°"),
                                 ("Arrows", "Nudge the selection 0.5 mm (Shift: 0.1 mm)"),
                                 ("M", "Measure: click two points"),
+                                ("I", "Current view: amps, voltage drop, hot spots"),
                                 ("Shift F", "Flip the selection to the other side"),
                                 ("Ctrl Z", "Undo the last change (again: redo)"),
                                 ("Ctrl K", "Command palette: commands, parts, nets"),
-                                ("Ctrl 1 2 3 4", "Schematic · Code · PCB · 3D"),
+                                ("Ctrl 1 … 5", "Schematic · Code · PCB · 3D · Parts Lab"),
                                 ("Esc", "Clear the selection"),
                                 ("Enter", "Send to the Copilot (Shift+Enter: new line)"),
                             ] {
@@ -1608,6 +1780,11 @@ impl Studio {
                             job.append(&format!("{}  {e}", icon::ERROR), 0.0, f(if e > 0 { theme::ERROR } else { theme::TEXT_DIM }));
                             job.append(&format!("     {}  {w}", icon::WARNING), 0.0, f(if w > 0 { theme::WARN } else { theme::TEXT_DIM }));
                             job.append(&format!("     {}  {u} unrouted", icon::ROUTE), 0.0, f(if u > 0 { theme::WARN } else { theme::TEXT_DIM }));
+                            if let Some(p) = &self.power {
+                                let n = p.findings.len();
+                                let c = if p.count("error") > 0 { theme::ERROR } else if n > 0 { theme::WARN } else { theme::TEXT_DIM };
+                                job.append(&format!("     {}  {n}", icon::BOLT), 0.0, f(c));
+                            }
                             egui::WidgetText::from(job)
                         } else {
                             let erc = self.netlist.as_ref().map(|n| (n.erc.errors, n.erc.warnings)).unwrap_or((0, 0));
@@ -1676,6 +1853,9 @@ impl Studio {
             self.measure_on = !self.measure_on;
             self.measure_pts.clear();
         }
+        if ui.input(|i| i.key_pressed(egui::Key::I) && !i.modifiers.ctrl && !i.modifiers.shift) && !typing {
+            self.toggle_current();
+        }
         if self.measure_on && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.measure_on = false;
             self.measure_pts.clear();
@@ -1710,6 +1890,8 @@ impl Studio {
                     view: v,
                     cache: &self.cache,
                     drc: self.drc.as_ref(),
+                    power: self.power.as_ref(),
+                    heat: [self.heat_tex[0].as_ref().map(|t| t.id()), self.heat_tex[1].as_ref().map(|t| t.id())],
                     cam: &mut self.cam,
                     layers: self.layers,
                     selection: &self.selection,
@@ -1843,6 +2025,8 @@ impl Studio {
                     layer_row(ui, &mut self.layers.ratsnest, "Ratsnest", theme::SELECT)
                         .on_hover_text("Unrouted connections, from the design-rule check (it runs by itself after each Build or edit)");
                     let _ = layer_row(ui, &mut self.layers.drc, "DRC markers", theme::WARN);
+                    layer_row(ui, &mut self.layers.current, "Current", canvas::heat_color(12.0, 1.0))
+                        .on_hover_text("Current density, voltage drop and hot spots from the last check (I)");
                 });
             });
 

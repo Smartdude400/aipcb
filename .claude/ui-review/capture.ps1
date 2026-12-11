@@ -91,6 +91,9 @@ $shots = [ordered]@{
     "pcb"         = @{ AIPCB_HOME = "off" }
     "pcb_select"  = @{ AIPCB_HOME = "off"; AIPCB_SELECT = $Select }
     "pcb_net"     = @{ AIPCB_HOME = "off"; AIPCB_NET = $Net }
+    "pcb_current" = @{ AIPCB_HOME = "off"; AIPCB_CURRENT = "1"; AIPCB_RIGHT = "checks" }
+    "lab_part"    = @{ AIPCB_HOME = "off"; AIPCB_LAB = "ssd1306_i2c" }
+    "lab_board"   = @{ AIPCB_HOME = "off"; AIPCB_LAB = "_board" }
     "chat"        = @{ AIPCB_HOME = "off"; AIPCB_DEMO_CHAT = "1" }
     "nets"        = @{ AIPCB_HOME = "off"; AIPCB_RIGHT = "nets" }
     "checks"      = @{ AIPCB_HOME = "off"; AIPCB_RIGHT = "checks" }
@@ -101,7 +104,7 @@ $shots = [ordered]@{
     "history"     = @{ AIPCB_HOME = "off"; AIPCB_HISTORY = "1" }
     "connections" = @{ AIPCB_HOME = "off"; AIPCB_CONNECT = "1" }
 }
-$hooks = @("AIPCB_HOME", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_PALETTE", "AIPCB_DEMO_CHAT",
+$hooks = @("AIPCB_HOME", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_CURRENT", "AIPCB_LAB", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_PALETTE", "AIPCB_DEMO_CHAT",
     "AIPCB_HISTORY", "AIPCB_CONNECT", "AIPCB_ASK", "AIPCB_RUN", "AIPCB_UNDO", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_CREATE", "AIPCB_ENDPOINT")
 $md = @("# Studio screenshots", "", "Board: $Name (copy of $From). Window sizes: $($Sizes -join ', ').", "")
 foreach ($size in $Sizes) {

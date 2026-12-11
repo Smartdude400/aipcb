@@ -114,7 +114,21 @@ the rest is grouped automatically). Name blocks by function when you design a bo
 FAB: fab.py leaves parts without an LCSC number (or dnp=True) out of the BOM and CPL: say which ones the user must \
 solder. Silkscreen and label text must be at least 0.8 mm. If JLCPCB's placement preview shows a part turned, add \
 ROTATIONS = {\"U3\": 180, \"SOT-23*\": 180} (degrees added in the CPL, by ref or footprint glob). check.py --strict \
-also refuses unconnected pins from the ERC: connect them or tie them to NC.";
+also refuses unconnected pins from the ERC: connect them or tie them to NC. \
+POWER: check.py also solves the current in the copper (tools/power.py: tracks, pours and vias as one resistor \
+network per rail) and prints each rail's current, the voltage drop its loads see, copper that runs hot (IPC-2221) \
+and what linear regulators burn; build/<board>/power.json has the details and uv run tools/power.py <board> the full \
+report. Give real currents in the circuit file with CURRENTS = {\"+3V3\": {\"source\": \"U3\", \"loads\": {\"U1\": 0.05}}, \
+\"V+\": {\"source\": \"Q1\", \"loads\": {\"J1?\": 1.5}}} (amps, globs allowed; \"copper\": 70 for 2 oz); without it \
+they are estimated. Fix power findings with wider tracks (NETCLASSES), pours, more vias or shorter paths, then \
+check again and compare the drops before and after. \
+PARTS LAB: check.py also checks every part tools/partlab.py knows (RP2040, ESP32, ATmega, STM32, displays, LEDs, \
+WS2812, LDOs, sensors, USB-C, crystals...) against its datasheet: supply range, decoupling, pins that must be tied, \
+pull-ups, LED current, I2C rise time, crystal load capacitance, USB-C CC resistors, regulator heat, most of it \
+simulated with ngspice; build/<board>/partlab.json has the details and uv run tools/partlab.py board <board> prints \
+them. uv run tools/partlab.py list shows the catalog; uv run tools/partlab.py run <part> [--bench <type> --set k=v] \
+tests one part on its own (e.g. --bench led --set vs=5 --set r=150). When you add a catalog part, use its symbol, \
+footprint and LCSC number from the catalog and fix what the part checks report.";
 
 /// Locate a Claude Code executable that can run headless with the user's own login.
 pub fn find_claude() -> Option<PathBuf> {

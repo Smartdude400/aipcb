@@ -108,7 +108,8 @@ def show(kind, words, limit=25):
         print(f"  {it['id']}{tag}  {it['desc'][:110]}{extra}")
 
 
-def pins(sym_id):
+def pin_rows(sym_id):
+    """(rows, props, sym_id) for a symbol: rows are (number, name, electrical type, unit, hidden)."""
     if ":" not in sym_id:  # bare name: find the library
         exact = [it["id"] for it in load_index("symbols") if it["id"].split(":", 1)[1].lower() == sym_id.lower()]
         if len(exact) != 1:
@@ -146,6 +147,12 @@ def pins(sym_id):
         num = re.search(r'\(number "((?:[^"\\]|\\.)*)"', piece)
         hidden = "(hide yes)" in piece.split("(name")[0]
         rows.append((num.group(1) if num else "?", nm.group(1) if nm else "?", m.group(1), cur_unit, hidden))
+
+    return rows, props, sym_id
+
+
+def pins(sym_id):
+    rows, props, sym_id = pin_rows(sym_id)
 
     def key(r):
         return (int(r[0]) if r[0].isdigit() else 10**6, r[0])

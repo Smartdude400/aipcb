@@ -9,7 +9,8 @@ scripted with `kicad-cli`.
   on either side), `LABELS` (reference designator size, `hide` globs), `RULES` (default net class track/clearance/
   via, board minimums), `NETCLASSES` (per-net track widths, glob patterns), `POURS` (copper zones for any net, area,
   priority, pad connection, `stitch` via pitch), `SCHEMATIC` (schematic blocks: `groups` title -> refs/globs,
-  `columns` order; the rest is grouped automatically, see `tools/schematic.py`), `ROTATIONS` (JLCPCB CPL rotation
+  `columns` order; the rest is grouped automatically, see `tools/schematic.py`), `CURRENTS` (supply currents per rail
+  for `tools/power.py`: `source` ref, `loads` ref/glob -> amps, `copper` um), `ROTATIONS` (JLCPCB CPL rotation
   corrections by ref or footprint glob) and `PLACEMENT` (ref -> [x, y, rot, side], mm from the board's
   top-left corner). The keys are documented in `tools/build.py`. `kicad_sync.py` draws outline and
   silkscreen as groups `aipcb-outline:<hash>` / `aipcb-silkscreen:<hash>` and redraws them only when the spec changes;
@@ -34,7 +35,14 @@ scripted with `kicad-cli`.
 ## Commands (run from the repo root)
 ```
 uv run tools/build.py <board> [--place]   # SKiDL ERC -> netlist -> schematic SVG -> sync .kicad_pcb
-uv run tools/check.py <board> [--strict]  # KiCad DRC, compact summary, full report in build/<board>/drc.json
+uv run tools/check.py <board> [--strict]  # KiCad DRC, compact summary, full report in build/<board>/drc.json;
+                                          # then the power analysis (its findings never change the exit code)
+uv run tools/power.py <board> [--res 0.2] # current in the copper: IR drop per load, IPC-2221 heating, regulator loss
+uv run tools/power.py --selftest          # the solver against closed-form resistances (track, pour, via, IPC)
+uv run tools/partlab.py test [<part>...] [--offline]  # Parts Lab suite: library tests + ngspice benches per part
+uv run tools/partlab.py run <part> [--bench led --set vs=5 --set r=150]  # one part, optionally with other values
+uv run tools/partlab.py board <board>     # datasheet rules + benches for the known parts on a board (check.py runs it)
+uv run tools/spice.py --selftest          # KiCad's ngspice (bin/ngspice.dll via ctypes) against closed-form circuits
 uv run tools/autoroute.py <board> [--clean] [--pour GND] [--passes N]  # Freerouting, then DRC
 uv run tools/edit.py <board> info|move|nudge|rotate|flip|lock|align|distribute|unroute ...  # edit by ref
 uv run tools/render.py <board> [--hq]     # build/<board>/render/{top,bottom,iso}.png + layout SVGs
@@ -97,7 +105,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
 - Command palette: ranked (exact part/net name first), with rotate/flip/lock/unroute for the selection; on the PCB,
   R rotates and Shift+F flips the selected parts (both through `tools/edit.py`); the part right-click menu has the
   same edits. Keys: F fit, R/Shift+F, arrows nudge 0.5 mm (Shift 0.1), M measure, Ctrl+Z undo/redo, Ctrl+K palette,
-  Ctrl+1..4 tabs, F1 (or ? in the view bar) lists them. A cursor readout (board mm, zoom %) sits top-right.
+  Ctrl+1..5 tabs (5 = Parts Lab), F1 (or ? in the view bar) lists them. A cursor readout (board mm, zoom %) sits top-right.
 - After a Build or a board edit Studio runs check.py quietly (job "Checking quietly"), so the ratsnest and the
   ERC/DRC status stay current. After an AI run that changed files, a chat note says what changed (circuit lines,
   parts moved, tracks, DRC before → after) with "View changes" (`model::line_diff`, `moved_parts`).
@@ -120,6 +128,28 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   `board_query` and `edit_board` tools).
 - App icon: `studio/assets/icon.ico` (embedded by `build.rs` with winresource; the build still works without the
   Windows SDK, just without the icon) and `icon.png` (window icon).
+- Power analysis (`tools/power.py`, numpy only): one resistor network per rail from view.json (tracks exact, pours
+  rasterized at ~0.2 mm, via barrels, pads joined to the cells under them), source pads at 0 V, loads draw their
+  current; solved with conjugate gradients and an aggregation multigrid preconditioner (tens to ~200 iterations).
+  Sources: a rail's connector (a row of identical connectors on a rail counts as outputs), regulators and pass parts
+  (diodes by anode/cathode, fuses, ferrites, FETs) link rails; the load of a rail is drawn from the one upstream.
+  Ground is solved with the return currents. Pour hot spots are judged on a 2 mm window (a single cell at a pad corner
+  spikes with finer grids). Writes `build/<board>/power.json` and `power_F.png`/`power_B.png` (density maps).
+- Parts Lab (`tools/partlab.py`, catalog in `tools/partlab_catalog.py`, SPICE in `tools/spice.py`): per part the
+  symbol, footprint, datasheet key pins (`pins`, regexes; KiCad 10 stacked pins `[1,15,38]` are expanded), LCSC
+  (jlcsearch, cached a day in build/_partlab/lcsc.json), supply range, `needs` rules and benches with defaults that
+  pass. Benches return metrics with limits, notes, a plot spec and the SPICE deck. `board` writes
+  build/<board>/partlab.json (checks with refs, status, and bench params to reopen); `selftest` is a made-up board
+  with one mistake per rule. Rail voltages come from net names, else power.json. Studio: Lab tab (`lab.rs`,
+  `Tab::Lab`, Ctrl+5, `AIPCB_TAB=lab`, `AIPCB_LAB=<part>|_board`) runs partlab.py itself (not a chat job), draws
+  the plots, and the Checks tab has a Parts section. The AI gets part problems in board_info and the context block,
+  and run_pipeline has a `partlab` step (`partlab.py <board> [command ...]`).
+- Current view (canvas `Layers::current`, view-bar bolt, key I, layer row, palette, `AIPCB_CURRENT=1`): the density
+  maps over the pours, tracks coloured by current density with particles moving the way the current flows (speed from
+  the density), the voltage drop at each rail's worst load, hot-spot markers, a legend top-right, and a tooltip with
+  amps, A/mm² and temperature rise. Checks tab: a Power section (rails, drop bars, regulator loss, findings that glide
+  to the spot, "Ask … to fix", "Look up real currents"). The AI gets a power line in the context block and
+  `power_summary` in board_info; run_pipeline has a `power` step.
 - Live 3D (`viewer3d.rs`): wgpu renders into an offscreen Rgba8Unorm texture (4x MSAA) registered with egui. It loads
   `build/<board>/3d/board.glb` (`kicad-cli pcb export glb --subst-models ...`, re-exported when the board is newer).
   GLB nodes are named by reference, so picking ray-casts each part's bounding box. glam 0.34 has no
@@ -142,7 +172,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   `AIPCB_CONFIG=<json>`, `AIPCB_STREAM_LOG=<file>` (log every line an OpenAI-compatible server streams), `AIPCB_ENDPOINT=ollama` (select and auto-configure at startup;
   `AIPCB_ASK` then waits for it), `AIPCB_CONNECT=1`, `AIPCB_PALETTE=<query>`, `AIPCB_EXPLODE=1`, and: `AIPCB_SCREENSHOT=<png>` saves the window and quits; `AIPCB_SELECT=U1,C2`, `AIPCB_NET`,
   `AIPCB_TAB=schematic|code|3d`, `AIPCB_RIGHT=objects|nets|checks`, `AIPCB_RUN=check`, `AIPCB_ASK=...`,
-  `AIPCB_DEMO_CHAT=1`, `AIPCB_UNDO=1`, `AIPCB_HISTORY=1` (open the chat history), `AIPCB_HIDDEN=1` (open off-screen, no taskbar button, no focus: use it for automated runs), `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts), `AIPCB_FX=1` (a burst and the scan line in the screenshot). Use these
+  `AIPCB_DEMO_CHAT=1`, `AIPCB_UNDO=1`, `AIPCB_HISTORY=1` (open the chat history), `AIPCB_HIDDEN=1` (open off-screen, no taskbar button, no focus: use it for automated runs), `AIPCB_SIZE=WxH` (start size), `AIPCB_STOP_AFTER=<s>` (press Stop after s seconds), `AIPCB_QUIET=1` (no toasts), `AIPCB_FX=1` (a burst and the scan line in the screenshot), `AIPCB_CURRENT=1` (the current view on), `AIPCB_LAB=<part id>|_board` (Parts Lab on that part). Use these
   to check UI changes visually. Screen control can't attach to the dev build.
 - egui 0.38 API notes: `App::ui(&mut self, ui, frame)`; `egui::Panel::left/right/top/bottom(..).show(ui, ..)`;
   `Frame::new()`; integer `Margin`/`CornerRadius`; `ctx.style_mut_of(Theme::Dark, ..)`. Load local images
@@ -153,6 +183,7 @@ Set `PYTHONIOENCODING=utf-8` when output is piped (SKiDL prints non-ASCII charac
   spokes on small SMD pads gave "starved thermal" DRC errors. Islands are removed. `stitch` places vias on a grid and
   one in every pour piece the grid missed, so top and bottom pours join. Stitching vias stay off silkscreen.
 - SKiDL's no-connect net is `builtins.NC` (`from skidl import NC` fails).
+- `POWER` is SKiDL's pin-drive constant (circuit files import it), so the currents key is `CURRENTS`.
 - Studio keeps undo snapshots of the circuit, board and project before each AI request and before each
   board-changing job (edit.py, autoroute, build --place) in `build/<board>/history/<ms>/` (last 20; dropped when
   nothing changed). Undo (Ctrl+Z) swaps them back, so a second Undo is Redo. Test hook `AIPCB_UNDO=1`.
