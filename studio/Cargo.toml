@@ -1,7 +1,8 @@
 [package]
 name = "aipcb-studio"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 bytemuck = { version = "1.25", features = ["derive"] }

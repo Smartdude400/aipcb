@@ -39,6 +39,7 @@ enum Tab {
     Code,
     Pcb,
     Render,
+    Lab,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -58,8 +59,11 @@ pub struct Studio {
     view: Option<View>,
     cache: Cache,
     drc: Option<Drc>,
+    /// tools/power.py results (check.py writes them after DRC) and the pour heat maps as textures (F, B)
+    pub(crate) power: Option<model::Power>,
+    pub(crate) heat_tex: [Option<egui::TextureHandle>; 2],
     netlist: Option<Netlist>,
-    mtimes: [Option<SystemTime>; 5], // view, drc, netlist, pcb, build status
+    mtimes: [Option<SystemTime>; 6], // view, drc, netlist, pcb, build status, power
     /// The last build.py run's result (failed builds keep the old netlist, so this says so).
     build_status: Option<model::BuildStatus>,
     /// Scroll the Code tab to this line (1-based) on the next frame.
@@ -95,6 +99,8 @@ pub struct Studio {
     nets_search: String,
     /// The chat history window is open.
     show_history: bool,
+    /// Parts Lab tab (lab.rs): catalog, results, bench edits, the board's part checks.
+    lab: lab::LabState,
     /// The saved conversation this chat belongs to (chats.rs); None until the first answer is saved.
     chat_id: Option<String>,
     /// The History window's list (read when it opens).
@@ -140,6 +146,9 @@ pub struct Studio {
     jobs: Vec<Job>,
     kicad_py: PathBuf,
     kicad_cli: PathBuf,
+
+    /// The window's normal (not maximized) size and whether it is maximized, saved when Studio closes.
+    win: Option<crate::providers::WindowState>,
 
     // AI backends
     cfg: Config,
@@ -246,12 +255,15 @@ impl Studio {
             view: None,
             cache: Cache::default(),
             drc: None,
+            power: None,
+            heat_tex: [None, None],
             netlist: None,
-            mtimes: [None; 5],
+            mtimes: [None; 6],
             build_status: None,
             code_jump: None,
             nets_search: String::new(),
             show_history: false,
+            lab: Default::default(),
             chat_id: None,
             history_list: Vec::new(),
             layers_open: true,
@@ -355,6 +367,7 @@ impl Studio {
             project_filter: String::new(),
             tools: Vec::new(),
             tools_rx: None,
+            win: None,
             tool_edit: Vec::new(),
             restart_needed: false,
             update: home::Update::Idle,
@@ -370,10 +383,14 @@ impl Studio {
         if let Ok(net) = std::env::var("AIPCB_NET") {
             s.hl_net = Some(net);
         }
+        if std::env::var("AIPCB_CURRENT").is_ok() {
+            s.layers.current = true;
+        }
         match std::env::var("AIPCB_TAB").as_deref() {
             Ok("schematic") => s.tab = Tab::Schematic,
             Ok("3d") => s.tab = Tab::Render,
             Ok("code") => s.tab = Tab::Code,
+            Ok("lab") => s.tab = Tab::Lab,
             _ => {}
         }
         match std::env::var("AIPCB_RIGHT").as_deref() {
@@ -382,7 +399,44 @@ impl Studio {
             Ok("checks") => s.right_tab = RightTab::Checks,
             _ => {}
         }
-        let editor_hook = ["AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_UNDO", "AIPCB_HISTORY"]
+        // Studio crashed last time: say so once, with where the details are
+        if let Some(dir) = providers::config_path().parent() {
+            let marker = dir.join("crashed");
+            if let Ok(what) = std::fs::read_to_string(&marker) {
+                let _ = std::fs::remove_file(&marker);
+                let first = what.lines().last().unwrap_or("").chars().take(160).collect::<String>();
+                s.chat.push(ChatItem::Note {
+                    text: format!(
+                        "Studio closed unexpectedly last time ({first}). The details are in {}. Please attach that file when you report the problem on GitHub.",
+                        dir.join("crash.log").display()
+                    ),
+                    color: theme::WARN,
+                });
+            }
+        }
+        if let Ok(id) = std::env::var("AIPCB_LAB") {
+            s.lab.selected = id;
+            s.tab = Tab::Lab;
+            s.lab.sim.mode = labsim::LabMode::Parts;
+        }
+        // AIPCB_SIM=1: the Lab's Simulate mode, started right away (the screenshot waits a few seconds into the run)
+        if std::env::var_os("AIPCB_SIM").is_some() {
+            s.tab = Tab::Lab;
+            s.lab.sim.mode = labsim::LabMode::Simulate;
+            s.lab.sim.autorun = true;
+            s.lab.sim.hooked = true;
+        }
+        if let Ok(t) = std::env::var("AIPCB_SIM_ASK") {
+            s.tab = Tab::Lab;
+            s.lab.sim.mode = labsim::LabMode::Simulate;
+            s.lab.sim.ask_hook = Some(t);
+            s.lab.sim.hooked = true;
+        }
+        // AIPCB_LAB_SET=led:vs=5,r=47 : simulate that bench of the selected part with these values (test hook)
+        if let Ok(spec) = std::env::var("AIPCB_LAB_SET") {
+            s.lab.hook = lab::parse_hook(&spec);
+        }
+        let editor_hook = ["AIPCB_LAB", "AIPCB_SIM", "AIPCB_SIM_ASK", "AIPCB_SELECT", "AIPCB_NET", "AIPCB_TAB", "AIPCB_RIGHT", "AIPCB_RUN", "AIPCB_ASK", "AIPCB_DEMO_CHAT", "AIPCB_EXPLODE", "AIPCB_STOP_AFTER", "AIPCB_UNDO", "AIPCB_HISTORY"]
             .iter()
             .any(|k| std::env::var_os(k).is_some());
         match std::env::var("AIPCB_HOME").as_deref() {
@@ -481,8 +535,10 @@ impl Studio {
         self.files = BoardFiles::new(&self.root, &self.board);
         self.view = None;
         self.drc = None;
+        self.power = None;
+        self.heat_tex = [None, None];
         self.netlist = None;
-        self.mtimes = [None; 5];
+        self.mtimes = [None; 6];
         self.build_status = None;
         self.selection.clear();
         self.hl_net = None;
@@ -548,7 +604,7 @@ impl Studio {
         }
         self.last_poll = Instant::now();
         let f = &self.files;
-        let now = [model::mtime(&f.view), model::mtime(&f.drc), model::mtime(&f.netlist), model::mtime(&f.pcb), model::mtime(&f.status)];
+        let now = [model::mtime(&f.view), model::mtime(&f.drc), model::mtime(&f.netlist), model::mtime(&f.pcb), model::mtime(&f.status), model::mtime(&f.power)];
         if now[4] != self.mtimes[4] {
             self.build_status = model::load_json(&f.status);
         }
@@ -565,6 +621,20 @@ impl Studio {
         }
         if now[1] != self.mtimes[1] {
             self.drc = model::load_json(&f.drc);
+        }
+        if now[5] != self.mtimes[5] {
+            self.power = model::load_json(&f.power);
+            self.heat_tex = [None, None];
+            if let Some(p) = &self.power {
+                let dir = f.power.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+                for (k, layer) in ["F", "B"].into_iter().enumerate() {
+                    let Some(h) = p.heat.get(layer) else { continue };
+                    let Ok(img) = image::open(dir.join(&h.png)) else { continue };
+                    let img = img.to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                    self.heat_tex[k] = Some(self.ctx.load_texture(format!("heat_{layer}"), ci, egui::TextureOptions::LINEAR));
+                }
+            }
         }
         if now[2] != self.mtimes[2] {
             self.netlist = model::load_json(&f.netlist);
@@ -585,6 +655,15 @@ impl Studio {
         }
         self.mtimes = now;
         self.load_code();
+    }
+
+    /// The current view on or off; without power.json yet it runs the check, which writes it.
+    pub(crate) fn toggle_current(&mut self) {
+        self.layers.current = !self.layers.current;
+        if self.layers.current && self.power.is_none() && !self.jobs.iter().any(|j| j.title == "Checking quietly") {
+            self.run_quiet_check();
+            self.toast("Solving the current in the copper…", theme::INFO);
+        }
     }
 
     fn agent_tool_running(&self) -> bool {
@@ -714,10 +793,39 @@ impl Studio {
 
     fn context_block(&self) -> String {
         let mut s = String::from("[aipcb context]\n");
+        let power = self.power.as_ref().map(|p| {
+            let rails: Vec<String> = p
+                .supply()
+                .filter(|r| r.note.is_none())
+                .map(|r| format!("{} {:.2} A, -{:.1} mV at {}", r.net, r.current, r.max_drop_mv, r.worst_load.as_deref().unwrap_or("-")))
+                .collect();
+            format!("power: {}; {} errors, {} warnings{}\n", rails.join("; "), p.count("error"), p.count("warning"), if p.assumed.is_empty() { "" } else { " (some currents estimated)" })
+        });
         s += &format!(
             "board: {b} (circuit circuits/{b}.py, layout boards/{b}/{b}.kicad_pcb)\n",
             b = self.board
         );
+        if let Some(b) = self.lab.board.as_ref().filter(|b| !b.checks.is_empty()) {
+            let bad: Vec<&str> = b.checks.iter().filter(|c| c.status == "fail" || c.status == "warn").map(|c| c.what.as_str()).take(6).collect();
+            s += &format!("part checks: {} errors, {} warnings{}\n", b.count("fail"), b.count("warn"), if bad.is_empty() { String::new() } else { format!(": {}", bad.join("; ")) });
+        }
+        let fw = self.root.join("firmware").join(&self.board).join("main.py");
+        match self.sim_engine() {
+            (labsim::Engine::Firmware, mcu) => s += &format!(
+                "firmware: {} MicroPython on {mcu}{} (tools/firmware.py {} pins | check)\n",
+                format_args!("firmware/{}/main.py", self.board),
+                if fw.exists() { "" } else { ", not written yet" },
+                self.board
+            ),
+            (_, _) if self.tab == Tab::Lab => s += &format!("simulation: no MicroPython chip, the circuit is simulated (tools/circuitsim.py {})\n", self.board),
+            _ => {}
+        }
+        if self.tab == Tab::Lab && self.lab.sim.mode == labsim::LabMode::Simulate {
+            s += &self.sim_context();
+        }
+        if self.tab == Tab::Lab && self.lab.sim.mode == labsim::LabMode::Parts && !self.lab.selected.is_empty() {
+            s += &format!("open in the Parts Lab: {} (tools/partlab.py run {})\n", self.lab.selected, self.lab.selected);
+        }
         let others: Vec<&str> = self.boards.iter().filter(|b| **b != self.board).map(|b| b.as_str()).collect();
         if !others.is_empty() {
             s += &format!("other boards: {}\n", others.join(", "));
@@ -741,6 +849,9 @@ impl Studio {
         }
         if let Some(n) = &self.netlist {
             s += &format!("last ERC: {} errors, {} warnings\n", n.erc.errors, n.erc.warnings);
+        }
+        if let Some(p) = power {
+            s += &p;
         }
         if self.selection.is_empty() {
             s += "selected in the app: nothing\n";
@@ -1655,9 +1766,32 @@ fn tool_icon(title: &str) -> &'static str {
 // ------------------------------------------------------------------ UI
 
 impl eframe::App for Studio {
+    /// Closing: stop the AI, the simulation and the read-only jobs (board-writing jobs finish on their own) and
+    /// remember the window size.
+    fn on_exit(&mut self) {
+        if let Some(a) = self.agent.take() {
+            a.stop();
+        }
+        self.sim_stop();
+        jobs::stop_on_exit();
+        let test_run = ["AIPCB_HIDDEN", "AIPCB_SIZE", "AIPCB_SCREENSHOT"].iter().any(|k| std::env::var_os(k).is_some());
+        if let (Some(w), false) = (self.win, test_run) {
+            // reload first: another Studio window may have saved settings since this one started
+            let mut cfg = Config::load();
+            cfg.window = Some(w);
+            cfg.save();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let (inner, maximized) = ui.ctx().input(|i| (i.viewport().inner_rect, i.viewport().maximized.unwrap_or(false)));
+        let normal = if maximized { self.win.map(|w| w.size) } else { inner.map(|r| [r.width(), r.height()]) };
+        if let Some(size) = normal.filter(|s| s[0] >= 200.0 && s[1] >= 200.0) {
+            self.win = Some(crate::providers::WindowState { size, maximized });
+        }
         self.pump_agent();
         self.pump_jobs();
+        self.lab_pump();
         self.pump_backends();
         self.poll_files(false);
         self.pump_tools();
@@ -1708,7 +1842,7 @@ impl eframe::App for Studio {
             if !(i.modifiers.command || i.modifiers.ctrl) {
                 return None;
             }
-            [(egui::Key::Num1, Tab::Schematic), (egui::Key::Num2, Tab::Code), (egui::Key::Num3, Tab::Pcb), (egui::Key::Num4, Tab::Render)]
+            [(egui::Key::Num1, Tab::Schematic), (egui::Key::Num2, Tab::Code), (egui::Key::Num3, Tab::Pcb), (egui::Key::Num4, Tab::Render), (egui::Key::Num5, Tab::Lab)]
                 .into_iter()
                 .find(|(k, _)| i.key_pressed(*k))
                 .map(|(_, t)| t)
@@ -1727,7 +1861,9 @@ impl eframe::App for Studio {
         } else {
             self.top_bar(ui, time);
             self.chat_panel(ui, time);
-            self.right_panel(ui);
+            if self.tab != Tab::Lab {
+                self.right_panel(ui);
+            }
             let rs = frame.wgpu_render_state().cloned();
             self.center(ui, time, rs.as_ref());
         }
@@ -1741,10 +1877,13 @@ impl eframe::App for Studio {
         fx::draw_bursts(ui.ctx(), &mut self.bursts, time);
 
         self.frame_no += 1;
+        if self.frame_no == 10 && std::env::var_os("AIPCB_PANIC").is_some() {
+            panic!("AIPCB_PANIC test hook");
+        }
         if let Some(path) = self.screenshot.clone() {
             if self.shot_done.load(std::sync::atomic::Ordering::SeqCst) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if self.frame_no >= 40 && !self.shot_requested && self.tools_rx.is_none() && self.jobs.is_empty() && self.agent.is_none() && self.config_rx.is_none() && self.discover_rx.is_none() && self.pending_ask.is_none() && !self.viewer.is_loading() {
+            } else if self.frame_no >= 40 && !self.shot_requested && self.tools_rx.is_none() && self.jobs.is_empty() && self.lab_idle() && self.agent.is_none() && self.config_rx.is_none() && self.discover_rx.is_none() && self.pending_ask.is_none() && !self.viewer.is_loading() {
                 // wait until any startup job / agent run has finished, then let the UI settle
                 if self.settle_until.is_none() {
                     self.settle_until = Some(Instant::now() + std::time::Duration::from_millis(700));
@@ -1782,6 +1921,10 @@ mod ui;
 mod dialogs;
 #[path = "home.rs"]
 mod home;
+#[path = "lab.rs"]
+mod lab;
+#[path = "labsim.rs"]
+mod labsim;
 
 #[cfg(test)]
 mod md_tests {

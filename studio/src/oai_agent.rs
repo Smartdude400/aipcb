@@ -52,16 +52,16 @@ fn tool_specs() -> Value {
     json!([
         f("read_file", "Read a text file in the project. Paths are relative to the project root, e.g. circuits/example_ldo.py.",
           json!({"path": {"type": "string"}, "offset": {"type": "integer", "description": "first line, 1-based"}, "limit": {"type": "integer"}}), &["path"]),
-        f("edit_file", "Replace one exact, unique occurrence of old_text with new_text in a file under circuits/, libs/ or boards/.",
+        f("edit_file", "Replace one exact, unique occurrence of old_text with new_text in a file under circuits/, libs/, boards/ or firmware/.",
           json!({"path": {"type": "string"}, "old_text": {"type": "string"}, "new_text": {"type": "string"}}), &["path", "old_text", "new_text"]),
-        f("write_file", "Create or overwrite a file under circuits/, libs/ or boards/.",
+        f("write_file", "Create or overwrite a file under circuits/, libs/, boards/ or firmware/ (firmware/<board>/main.py is the MicroPython program).",
           json!({"path": {"type": "string"}, "content": {"type": "string"}}), &["path", "content"]),
         f("list_files", "List project files. Optional directory and a filename filter like *.py.",
           json!({"dir": {"type": "string"}, "pattern": {"type": "string"}}), &[]),
         f("search", "Case-insensitive text search in project files. Returns path:line: text.",
           json!({"query": {"type": "string"}, "dir": {"type": "string"}}), &["query"]),
-        f("run_pipeline", "Run a pipeline step: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC), autoroute (args e.g. --pour GND, --clean), render, fab. Runs on the current board unless board names another one (circuits/<board>.py must exist).",
-          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
+        f("run_pipeline", "Run a pipeline step: build (ERC, netlist, sync board; args --place applies PLACEMENT), check (DRC, then the power analysis), autoroute (args e.g. --pour GND, --clean), render, fab, power (the full current / voltage-drop / heating report), partlab (datasheet rules and simulated benches for the known parts on the board; args \"list\" for the catalog, or \"run <part> --bench <type> --set k=v\" to test one part), firmware (MicroPython on the board's microcontroller, simulated with the board's real LEDs, buttons, servos, WS2812s and I2C parts; args \"pins\" maps each GPIO to what it drives, \"check --seconds 5 --press SW1@1.5\" runs firmware/<board>/main.py (pressing that button at 1.5 s) and reports pin activity, devices and errors with line numbers, \"new\" writes a blink starter), circuitsim (boards without a MicroPython chip: the whole circuit in ngspice; args \"--seconds 6\", \"--press SW1\"; reports how each LED blinks and its current). Runs on the current board unless board names another one (circuits/<board>.py must exist).",
+          json!({"step": {"type": "string", "enum": ["build", "check", "autoroute", "render", "fab", "power", "partlab", "firmware", "circuitsim"]}, "args": {"type": "string"}, "board": {"type": "string", "description": "optional; default: the current board"}}), &["step"]),
         f("board_info", "Parts (value, footprint, LCSC, pin to net), nets, ERC and DRC results of the current board.",
           json!({}), &[]),
         f("board_query", "Parts on the current board: position (mm from the board's top-left corner, like PLACEMENT), rotation, side, size, locked, and the net on each pad. Give refs to see only some parts. Use this instead of reading the .kicad_pcb.",
@@ -799,10 +799,10 @@ fn resolve(root: &Path, p: &str) -> Result<PathBuf, String> {
 fn writable(root: &Path, path: &Path) -> Result<(), String> {
     let rel = path.strip_prefix(root).map_err(|_| "outside the project")?;
     let first = rel.components().next().map(|c| c.as_os_str().to_string_lossy().to_string()).unwrap_or_default();
-    if ["circuits", "libs", "boards"].contains(&first.as_str()) {
+    if ["circuits", "libs", "boards", "firmware"].contains(&first.as_str()) {
         Ok(())
     } else {
-        Err("Only files under circuits/, libs/ and boards/ can be changed".into())
+        Err("Only files under circuits/, libs/, boards/ and firmware/ can be changed".into())
     }
 }
 
@@ -897,7 +897,7 @@ fn execute(name: &str, a: &Value, root: &Path, board: &str, existing: &[String],
         }
         "run_pipeline" => {
             let step = s("step");
-            if !["build", "check", "autoroute", "render", "fab"].contains(&step.as_str()) {
+            if !["build", "check", "autoroute", "render", "fab", "power", "partlab", "firmware", "circuitsim"].contains(&step.as_str()) {
                 return Err(format!("Unknown step {step}"));
             }
             let args: Vec<String> = s("args").split_whitespace().map(String::from).collect();
@@ -1083,7 +1083,7 @@ fn clip(s: &str, n: usize) -> String {
     format!("{}… ({} more bytes)", &s[..i], s.len() - i)
 }
 
-/// Compact board summary from build/<board>/netlist.json and drc.json.
+/// Compact board summary from build/<board>/netlist.json, drc.json and power.json.
 pub fn board_info(root: &Path, board: &str) -> String {
     let b = root.join("build").join(board);
     let mut s = String::new();
@@ -1123,12 +1123,70 @@ pub fn board_info(root: &Path, board: &str) -> String {
             }
         }
     }
+    if let Some(p) = crate::model::load_json::<crate::model::Power>(&b.join("power.json")) {
+        s += &power_summary(&p);
+    }
+    if let Some(v) = crate::model::load_json::<Value>(&b.join("partlab.json")) {
+        let bad: Vec<String> = v["checks"].as_array().into_iter().flatten()
+            .filter(|c| matches!(c["status"].as_str(), Some("fail" | "warn")))
+            .map(|c| format!("- [{}] {}", if c["status"] == "fail" { "error" } else { "warning" }, c["what"].as_str().unwrap_or("")))
+            .collect();
+        s += &format!("part checks (tools/partlab.py): {} known parts, {} problems\n", v["matched"].as_object().map_or(0, |m| m.len()), bad.len());
+        for l in bad.iter().take(20) {
+            s += l;
+            s += "\n";
+        }
+    }
+    s
+}
+
+/// Power analysis in a few lines, for the AI: rails, worst drops, regulators, findings.
+pub fn power_summary(p: &crate::model::Power) -> String {
+    let mut s = String::from("power (tools/power.py):\n");
+    for r in &p.rails {
+        if let Some(n) = &r.note {
+            s += &format!("- {}: {n}\n", r.net);
+            continue;
+        }
+        let at = r.worst_load.as_deref().unwrap_or("-");
+        let pct = r.loads.iter().find(|l| Some(&l.reference) == r.worst_load.as_ref()).and_then(|l| l.pct).map(|x| format!(" ({x:.2} %)")).unwrap_or_default();
+        s += &format!("- {} {:.3} A from {}: worst {} {:.1} mV at {at}{pct}, copper loss {:.1} mW\n", r.net, r.current, r.sources.join(","), if r.ground { "rise" } else { "drop" }, r.max_drop_mv, r.loss_w * 1000.0);
+    }
+    for x in &p.parts {
+        s += &format!("- {} regulator burns {:.2} W, about {:.0} C\n", x.reference, x.p_w, x.tj);
+    }
+    for f in &p.findings {
+        s += &format!("- [{}] {}\n", f.severity, f.what);
+    }
+    if !p.assumed.is_empty() {
+        s += &format!("(currents estimated for {}: set CURRENTS in the circuit file)\n", p.assumed.join(", "));
+    }
     s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_summary_reads_power_json() {
+        let j = r#"{"rails": [{"net": "V+", "v": null, "sources": ["Q1"], "current": 12.0, "max_drop_mv": 57.3, "worst_load": "J11",
+            "loss_w": 0.64, "loads": [{"ref": "J11", "a": 1.5, "drop_mv": 57.3, "pct": null, "at": [140.0, 135.0], "assumed": false}]},
+            {"net": "+1V1", "note": "made inside U1 (its own regulator); not solved"}],
+            "parts": [{"ref": "U3", "p_w": 0.19, "theta": 90, "tj": 42.0, "linear": true}],
+            "flow": {"F": [[1.0, 2.0, 0.0, 1.0, 3.5, "GND"]]},
+            "findings": [{"severity": "error", "net": "V+", "refs": [], "pos": [137.9, 120.5], "what": "V+ pour narrows here"}],
+            "assumed": ["U1"]}"#;
+        let p: crate::model::Power = serde_json::from_str(j).unwrap();
+        assert_eq!(p.count("error"), 1);
+        assert_eq!(p.flow["F"][0].5, "GND");
+        let s = power_summary(&p);
+        assert!(s.contains("V+ 12.000 A from Q1: worst drop 57.3 mV at J11"), "{s}");
+        assert!(s.contains("+1V1: made inside U1"), "{s}");
+        assert!(s.contains("U3 regulator burns 0.19 W"), "{s}");
+        assert!(s.contains("[error] V+ pour narrows here"), "{s}");
+        assert!(s.contains("currents estimated for U1"), "{s}");
+    }
 
     fn feed(chunks: &[&str]) -> String {
         let (tx, rx) = channel();

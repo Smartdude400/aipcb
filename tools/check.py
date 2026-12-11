@@ -1,11 +1,12 @@
 """Run KiCad DRC on a board and print a compact summary.
 
-    uv run tools/check.py <board> [--strict]
+    uv run tools/check.py <board> [--strict] [--no-power] [--no-parts]
 
 Writes the full report to build/<board>/drc.json.
 Exit code: 0 = no errors (and, with --strict, no warnings, no unrouted nets and no unconnected pins from the
 SKiDL ERC), 1 otherwise. Unrouted connections are listed separately so placement-only boards can still be checked.
-Positions are printed in mm from the board's top-left corner, like PLACEMENT (drc.json keeps KiCad's own
+Then tools/power.py reports current, voltage drop and copper heating (build/<board>/power.json); its findings do
+not change the exit code. Positions are printed in mm from the board's top-left corner, like PLACEMENT (drc.json keeps KiCad's own
 coordinates and gets a "board_origin" entry).
 """
 
@@ -87,6 +88,22 @@ def main():
         print(f"\n[ERC] {len(unconnected)} unconnected pin(s) in the circuit (connect them or mark them NC):")
         for m in unconnected[:12]:
             print("   - " + m)
+    if "--no-power" not in sys.argv:
+        # current, IR drop and copper heating (tools/power.py); reported, never part of the exit code
+        print()
+        try:
+            import power
+            power.main([name, "--quiet"])
+        except Exception as e:  # noqa: BLE001  (a missing or odd board must not break the DRC result)
+            print(f"POWER: skipped ({type(e).__name__}: {e})")
+    if "--no-parts" not in sys.argv:
+        # datasheet rules and simulated benches for the parts the Parts Lab knows (tools/partlab.py)
+        print()
+        try:
+            import partlab
+            partlab.main([name, "--quiet"])
+        except Exception as e:  # noqa: BLE001
+            print(f"PARTS: skipped ({type(e).__name__}: {e})")
     bad = n_err > 0 or (strict and (n_warn > 0 or unrouted or unconnected))
     sys.exit(1 if bad else 0)
 

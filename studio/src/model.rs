@@ -103,6 +103,119 @@ pub struct Graphic {
     pub fill: bool,
 }
 
+// ---------------------------------------------------------------- power analysis (tools/power.py)
+
+/// build/<board>/power.json: current through the copper of every rail, IR drop, heating.
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct Power {
+    pub copper_um: f32,
+    pub rails: Vec<PowerRail>,
+    pub tracks: Vec<PowerTrack>,
+    pub vias: Vec<PowerVia>,
+    pub parts: Vec<PowerPart>,
+    /// "F" / "B" -> current-density image of the pours
+    pub heat: BTreeMap<String, HeatMap>,
+    /// "F" / "B" -> sample points in the pours: [x, y, ux, uy, A/mm2, net]
+    pub flow: BTreeMap<String, Vec<(f32, f32, f32, f32, f32, String)>>,
+    pub findings: Vec<PowerFinding>,
+    pub jmax: f32,
+    pub assumed: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct PowerRail {
+    pub net: String,
+    pub v: Option<f32>,
+    pub sources: Vec<String>,
+    pub current: f32,
+    pub loads: Vec<PowerLoad>,
+    pub max_drop_mv: f32,
+    pub worst_load: Option<String>,
+    pub loss_w: f32,
+    pub ground: bool,
+    pub assumed: Vec<String>,
+    pub unreached: Vec<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct PowerLoad {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub a: f32,
+    pub assumed: bool,
+    pub drop_mv: f32,
+    pub pct: Option<f32>,
+    pub at: Option<P>,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct PowerTrack {
+    pub net: String,
+    pub layer: String,
+    pub w: f32,
+    /// current flows from a to b
+    pub a: P,
+    pub b: P,
+    pub i: f32,
+    pub j: f32,
+    pub dt: f32,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct PowerVia {
+    pub net: String,
+    pub pos: P,
+    pub i: f32,
+    pub dt: f32,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct PowerPart {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub p_w: f32,
+    pub tj: f32,
+    pub linear: bool,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct HeatMap {
+    pub png: String,
+    pub origin: P,
+    pub h: f32,
+    pub w: u32,
+    pub hgt: u32,
+}
+
+#[derive(Deserialize, Clone, Default, Debug)]
+#[serde(default)]
+pub struct PowerFinding {
+    pub severity: String,
+    pub net: String,
+    pub refs: Vec<String>,
+    pub pos: Option<P>,
+    pub what: String,
+}
+
+impl Power {
+    pub fn count(&self, sev: &str) -> usize {
+        self.findings.iter().filter(|f| f.severity == sev).count()
+    }
+    /// The supply rails (not ground) that carry current.
+    pub fn supply(&self) -> impl Iterator<Item = &PowerRail> {
+        self.rails.iter().filter(|r| !r.ground)
+    }
+}
+
 // ---------------------------------------------------------------- DRC report (kicad-cli json)
 
 #[derive(Deserialize, Clone, Default, Debug)]
@@ -270,6 +383,7 @@ pub struct BoardFiles {
     pub pro: PathBuf,
     pub view: PathBuf,
     pub drc: PathBuf,
+    pub power: PathBuf,
     pub netlist: PathBuf,
     pub schematic: PathBuf,
     pub render_dir: PathBuf,
@@ -285,6 +399,7 @@ impl BoardFiles {
             pro: root.join("boards").join(name).join(format!("{name}.kicad_pro")),
             view: b.join("view.json"),
             drc: b.join("drc.json"),
+            power: b.join("power.json"),
             netlist: b.join("netlist.json"),
             schematic: b.join("schematic").join(format!("{name}.svg")),
             render_dir: b.join("render"),

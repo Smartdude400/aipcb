@@ -37,6 +37,8 @@ Optional names a circuit file may define at top level:
         # schematic blocks (refs or globs) and their left-to-right order; parts in no group are grouped
         # automatically (each IC or connector with its passives). Without SCHEMATIC everything is automatic.
     ROTATIONS = {"U3": 180, "SOT-23*": 180}  # JLCPCB placement corrections (degrees added in cpl.csv), see fab.py
+    CURRENTS = {"+3V3": {"source": "U2", "loads": {"U1": 0.05}}, "VSERVO": {"source": "J2", "loads": {"J1?": 1.0}}}
+        # supply currents in amps for tools/power.py (IR drop, track heating); without it they are estimated
     PLACEMENT = {"U1": [15, 10, 90], "J1": [3, 10, 0, "bottom"]}
         # mm from the board's top-left corner, rotation in degrees, optional side.
         # Applied only with --place, so moves made later in the KiCad GUI are not overwritten.
@@ -347,6 +349,7 @@ def main():
     data["pours"] = g.get("POURS")
     data["schematic"] = g.get("SCHEMATIC")
     data["rotations"] = g.get("ROTATIONS")
+    data["currents"] = g.get("CURRENTS")
     data["name"] = name
     data["erc"] = {"errors": erc_err, "warnings": erc_warn, "messages": collect_erc.items, "unconnected": unconnected}
     paths["netlist_json"].write_text(json.dumps(data, indent=2), encoding="utf-8")

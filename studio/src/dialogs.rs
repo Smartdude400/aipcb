@@ -407,6 +407,9 @@ enum Act {
     FabFolder,
     Editor,
     History,
+    Current,
+    /// Parts Lab with this part (or the board report) selected; "_sim" opens the Lab's Simulate mode
+    Lab(String),
     /// tools/edit.py --json <ops>: (title, ops)
     Edit(String, String),
 }
@@ -898,6 +901,14 @@ impl Studio {
         add("Go to PCB", "\u{E950}", Act::Tab(Tab::Pcb), "board layout");
         add("Go to 3D", "\u{F158}", Act::Tab(Tab::Render), "render");
         add("Fit board in view", "\u{E9A6}", Act::Fit, "zoom");
+        add(if self.layers.current { "Hide the current view (I)" } else { "Show the current view (I): amps, voltage drop, hot spots" }, "\u{E945}", Act::Current, "power current ir drop voltage heat thermal amps density");
+        add("Power report (current, voltage drop, heating)", "\u{E945}", Act::Run("Power analysis", "power.py", vec![]), "power current ir drop voltage heat thermal ipc");
+        add("Go to the Lab", "\u{F0E2}", Act::Tab(Tab::Lab), "parts lab test simulate spice ngspice bench datasheet");
+        add("Simulate the board: run firmware or power it on (Lab)", "\u{E768}", Act::Lab("_sim".into()), "simulate run firmware micropython code blink led circuit spice 555 oled servo flash");
+        add("Check the parts on this board (Parts Lab)", "\u{E9D5}", Act::Lab("_board".into()), "parts lab datasheet rules pull-up decoupling led crystal usb-c");
+        for (id, name, cat) in self.lab_catalog_names() {
+            add(&format!("Lab: test {name}"), "\u{F0E2}", Act::Lab(id), &format!("parts lab simulate {cat}"));
+        }
         add("3D: isometric", "\u{F158}", Act::View3d(Preset::Iso), "");
         add("3D: top", "\u{F158}", Act::View3d(Preset::Top), "");
         add("3D: bottom", "\u{F158}", Act::View3d(Preset::Bottom), "");
@@ -1061,12 +1072,28 @@ impl Studio {
             self.palette_open = false;
             let act = shown.into_iter().nth(i).map(|(_, _, a)| a);
             // editor commands leave the Home screen
-            if matches!(act, Some(Act::Run(..) | Act::Tab(_) | Act::Fit | Act::View3d(_) | Act::Select(_) | Act::Net(_) | Act::Ask(_) | Act::NewChat | Act::Edit(..) | Act::History)) {
+            if matches!(act, Some(Act::Run(..) | Act::Tab(_) | Act::Fit | Act::View3d(_) | Act::Select(_) | Act::Net(_) | Act::Ask(_) | Act::NewChat | Act::Edit(..) | Act::History | Act::Current | Act::Lab(_))) {
                 self.home = None;
             }
             match act {
                 Some(Act::Run(t, s, a)) => self.run_tool(t, s, &a),
                 Some(Act::Tab(t)) => self.tab = t,
+                Some(Act::Current) => {
+                    self.tab = Tab::Pcb;
+                    self.toggle_current();
+                }
+                Some(Act::Lab(id)) if id == "_sim" => {
+                    self.tab = Tab::Lab;
+                    self.lab.sim.mode = super::labsim::LabMode::Simulate;
+                }
+                Some(Act::Lab(id)) => {
+                    self.tab = Tab::Lab;
+                    self.lab.sim.mode = super::labsim::LabMode::Parts;
+                    self.lab.selected = id.clone();
+                    if id == "_board" {
+                        self.lab_check_board();
+                    }
+                }
                 Some(Act::Fit) => {
                     self.tab = Tab::Pcb;
                     self.fit_glide = true;
